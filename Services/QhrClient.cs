@@ -31,18 +31,33 @@ public sealed class QhrClient : IDisposable
         string token,
         EncryptedAttendanceCache? attendanceCache = null,
         bool offlineOnly = false)
+        : this(baseUrl, token, attendanceCache, offlineOnly, CreateHttpClient())
+    {
+    }
+
+    internal QhrClient(
+        string baseUrl,
+        string token,
+        EncryptedAttendanceCache? attendanceCache,
+        bool offlineOnly,
+        HttpClient httpClient)
     {
         _baseUri = new Uri(baseUrl.TrimEnd('/') + "/");
         _token = NormalizeToken(token);
         _attendanceCache = attendanceCache;
         _offlineOnly = offlineOnly;
+        _httpClient = httpClient;
+    }
+
+    private static HttpClient CreateHttpClient()
+    {
         var handler = new HttpClientHandler
         {
             AllowAutoRedirect = false,
             UseCookies = false,
             AutomaticDecompression = DecompressionMethods.All
         };
-        _httpClient = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(45) };
+        return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(45) };
     }
 
     public bool IsLoggedIn => _cookieHeader.Length > 0;
@@ -54,6 +69,7 @@ public sealed class QhrClient : IDisposable
         DateOnly endDate,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (_attendanceCache is null) return (Array.Empty<AttendanceRecord>(), false);
         try
         {
@@ -71,7 +87,7 @@ public sealed class QhrClient : IDisposable
                 : "本地加密档案尚无数据";
             return (result, hasAllRequestedMonths);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!NetworkFailure.IsCallerCancellation(ex, cancellationToken))
         {
             LastCacheStatus = "本地加密档案读取失败";
             return (Array.Empty<AttendanceRecord>(), false);
@@ -135,6 +151,7 @@ public sealed class QhrClient : IDisposable
         bool refreshRecentMonths = true,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (endDate < startDate) throw new ArgumentException("结束日期不能早于开始日期");
 
         IReadOnlyList<AttendanceRecord> cachedRecords = Array.Empty<AttendanceRecord>();
@@ -147,7 +164,7 @@ public sealed class QhrClient : IDisposable
                     ? $"本地加密档案 {cachedRecords.Count} 天"
                     : "本地加密档案尚无数据";
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!NetworkFailure.IsCallerCancellation(ex, cancellationToken))
             {
                 LastCacheStatus = "本地加密档案读取失败";
             }
@@ -213,15 +230,20 @@ public sealed class QhrClient : IDisposable
             }
         }
 
-        catch (Exception ex) when (ex is not OperationCanceledException &&
-                                   (cachedRecords.Any(item => item.Date >= startDate && item.Date <= endDate) ||
-                                    endDate < new DateOnly(DateTime.Today.Year, DateTime.Today.Month, 1).AddMonths(-1)))
+        catch (Exception ex) when (!NetworkFailure.IsCallerCancellation(ex, cancellationToken))
         {
             var fallback = cachedRecords
                 .Where(item => item.Date >= startDate && item.Date <= endDate)
                 .OrderBy(item => item.Date)
                 .ToArray();
-            LastCacheStatus = $"QHR 读取失败，已使用本地加密档案 {fallback.Length} 天";
+            var reason = NetworkFailure.GetMessage(ex, "QHR");
+            if (fallback.Length == 0)
+            {
+                LastCacheStatus = $"{reason} 所选月份无可用本地考勤记录";
+                throw new InvalidOperationException(
+                    $"{reason}\n本机没有所选月份的考勤缓存，请恢复网络后刷新数据。", ex);
+            }
+            LastCacheStatus = $"{reason} 已使用本地加密档案 {fallback.Length} 天";
             progress?.Report(LastCacheStatus);
             return fallback;
         }
@@ -262,6 +284,7 @@ public sealed class QhrClient : IDisposable
             ? cachedRecords.Min(item => item.Date)
             : approvalOnlineStart;
         var leaveApprovalSyncSucceeded = false;
+        var syncWarnings = new List<string>();
         var approvalRangeText = refreshRecentMonths
             ? "本月与上月"
             : $"{approvalOnlineStart:yyyy-MM} 至 {approvalOnlineEnd:yyyy-MM}";
@@ -273,10 +296,12 @@ public sealed class QhrClient : IDisposable
                 approvalOnlineEnd,
                 cancellationToken);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!NetworkFailure.IsCallerCancellation(ex, cancellationToken))
         {
             delayedDeductionsByDate = new Dictionary<DateOnly, double>();
-            progress?.Report("延时工时同步失败，正在使用本地加密档案补回…");
+            var warning = $"{NetworkFailure.GetMessage(ex, "延时工时接口")} 保留已有本地扣减记录，恢复网络后可再次刷新";
+            syncWarnings.Add(warning);
+            progress?.Report(warning);
         }
         try
         {
@@ -290,11 +315,13 @@ public sealed class QhrClient : IDisposable
             approvedLeavesByDate = approvedLeaveResult.LeavesByDate;
             leaveApprovalSyncSucceeded = approvedLeaveResult.BackfillComplete;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!NetworkFailure.IsCallerCancellation(ex, cancellationToken))
         {
             // 单个审批流偶发不可用时不影响其他数据源，历史请假随后由加密档案补回。
             approvedLeavesByDate = new Dictionary<DateOnly, IReadOnlyList<LeaveEntry>>();
-            progress?.Report("请假申请同步失败，正在使用本地加密档案补回…");
+            var warning = $"{NetworkFailure.GetMessage(ex, "请假申请接口")} 保留已有本地请假记录，恢复网络后可再次刷新";
+            syncWarnings.Add(warning);
+            progress?.Report(warning);
         }
         var today = DateOnly.FromDateTime(DateTime.Today);
 
@@ -343,18 +370,21 @@ public sealed class QhrClient : IDisposable
                     {
                         await _attendanceCache.MarkLeaveApprovalBackfillCompletedAsync(cancellationToken);
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    catch (Exception ex) when (!NetworkFailure.IsCallerCancellation(ex, cancellationToken))
                     {
                         // 标记失败只会导致下次再次核对历史请假，不影响已经保存的加密考勤档案。
                     }
                 }
                 LastCacheStatus = $"本地加密已保存 {mergedRecords.Count} 天";
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!NetworkFailure.IsCallerCancellation(ex, cancellationToken))
             {
                 LastCacheStatus = "本地加密保存失败";
             }
         }
+
+        if (syncWarnings.Count > 0)
+            LastCacheStatus = $"{LastCacheStatus} · {string.Join("；", syncWarnings)}";
 
         return mergedRecords
             .Where(item => item.Date >= startDate && item.Date <= endDate)
@@ -597,7 +627,7 @@ public sealed class QhrClient : IDisposable
                         normalizedDetails.Any(item => item.Kind == LeaveKind.Unknown));
                 }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!NetworkFailure.IsCallerCancellation(ex, cancellationToken))
             {
                 // 单条详情失败时保留列表页提示，未知类型只展示、不抵扣，避免误扣加班费。
             }

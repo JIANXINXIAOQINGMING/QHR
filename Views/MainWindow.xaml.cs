@@ -164,7 +164,8 @@ public partial class MainWindow : Window
     private async Task RefreshDataAsync(
         bool forceHolidaySync,
         bool refreshRecentMonths = true,
-        string? busyStatus = null)
+        string? busyStatus = null,
+        CancellationToken cancellationToken = default)
     {
         if (_isBusy) return;
         if (!TryGetDateRange(out var startDate, out var endDate)) return;
@@ -172,23 +173,55 @@ public partial class MainWindow : Window
         SetBusy(true, busyStatus ?? "正在读取 QHR 数据…");
         try
         {
+            var calendarStart = new DateOnly(startDate.Year, 1, 1);
+            var calendarEnd = new DateOnly(endDate.Year, 12, 31);
+            var cachedTask = _qhrClient.LoadCachedAttendanceAsync(startDate, endDate, cancellationToken);
+            var cachedCalendarTask = _holidayService.GetCalendarAsync(
+                calendarStart, calendarEnd, cancellationToken: cancellationToken, useCacheOnly: true);
+            await Task.WhenAll(cachedTask, cachedCalendarTask);
+            cancellationToken.ThrowIfCancellationRequested();
+            _lastCalendar = await cachedCalendarTask;
+            var cached = await cachedTask;
+            _lastAttendance = cached.Records;
+            RecalculateCurrentResults();
+            if (cached.Records.Count > 0)
+            {
+                // 网络请求在后台继续，已有本地记录先展示给用户。
+                RefreshOverlay.Visibility = Visibility.Collapsed;
+            }
+
             var progress = new Progress<string>(message =>
             {
                 HeaderStatusText.Text = message;
                 RefreshOverlayStatusText.Text = message;
             });
-            var calendarStart = new DateOnly(startDate.Year, 1, 1);
-            var calendarEnd = new DateOnly(endDate.Year, 12, 31);
             var attendanceTask = _qhrClient.FetchAttendanceAsync(
                 startDate,
                 endDate,
                 progress,
-                refreshRecentMonths);
-            var calendarTask = _holidayService.GetCalendarAsync(calendarStart, calendarEnd, forceHolidaySync);
-            await Task.WhenAll(attendanceTask, calendarTask);
+                refreshRecentMonths,
+                cancellationToken);
+            var calendarTask = _holidayService.GetCalendarAsync(
+                calendarStart, calendarEnd, forceHolidaySync, cancellationToken,
+                useCacheOnly: _qhrClient.IsOfflineMode);
 
-            _lastAttendance = await attendanceTask;
-            _lastCalendar = await calendarTask;
+            async Task ApplyAttendanceAsync()
+            {
+                _lastAttendance = await attendanceTask;
+                cancellationToken.ThrowIfCancellationRequested();
+                RecalculateCurrentResults();
+                if (_lastAttendance.Count > 0) RefreshOverlay.Visibility = Visibility.Collapsed;
+            }
+
+            async Task ApplyCalendarAsync()
+            {
+                _lastCalendar = await calendarTask;
+                cancellationToken.ThrowIfCancellationRequested();
+                RecalculateCurrentResults();
+            }
+
+            await Task.WhenAll(ApplyAttendanceAsync(), ApplyCalendarAsync());
+
             MergeCurrentRangeIntoAnalysis(startDate, endDate);
             RecalculateCurrentResults();
             if (_analysisLoadedOn is not null) RecalculateAnalysisResults();
@@ -196,9 +229,14 @@ public partial class MainWindow : Window
                 ? $"离线查看 · {_qhrClient.LastCacheStatus}"
                 : $"更新完成 · {DateTime.Now:HH:mm} · {_qhrClient.LastCacheStatus}";
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            HeaderStatusText.Text = "已取消本次刷新";
+        }
         catch (Exception ex)
         {
-            HeaderStatusText.Text = "更新失败";
+            HeaderStatusText.Text = _lastAttendance.Count > 0 ? "在线更新失败，继续显示本地记录" : "更新失败";
+            OverviewStatusText.Text = $"节假日：{_holidayService.LastStatus} · 考勤：{_qhrClient.LastCacheStatus}";
             MessageBox.Show(this, GetFriendlyDataError(ex), "无法刷新数据", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         finally
@@ -585,7 +623,8 @@ public partial class MainWindow : Window
                     endDate,
                     progress,
                     refreshRecentMonths: false);
-            var calendar = await _holidayService.GetCalendarAsync(startDate, endDate, false);
+            var calendar = await _holidayService.GetCalendarAsync(
+                startDate, endDate, useCacheOnly: _qhrClient.IsOfflineMode);
             var calculated = _calculator.Calculate(attendance, calendar, _settings)
                 .OrderBy(item => item.Date)
                 .ToArray();
@@ -1001,7 +1040,8 @@ public partial class MainWindow : Window
                 today,
                 progress,
                 refreshRecentMonths: false);
-            var calendarTask = _holidayService.GetCalendarAsync(calendarStart, calendarEnd, false);
+            var calendarTask = _holidayService.GetCalendarAsync(
+                calendarStart, calendarEnd, useCacheOnly: _qhrClient.IsOfflineMode);
             await Task.WhenAll(attendanceTask, calendarTask);
             _analysisAttendance = await attendanceTask;
             _analysisCalendar = await calendarTask;
@@ -2509,15 +2549,17 @@ public partial class MainWindow : Window
         {
             var calendarStart = new DateOnly(startDate.Year, 1, 1);
             var calendarEnd = new DateOnly(endDate.Year, 12, 31);
-            _lastCalendar = await _holidayService.GetCalendarAsync(calendarStart, calendarEnd, true);
+            _lastCalendar = await _holidayService.GetCalendarAsync(
+                calendarStart, calendarEnd, true, useCacheOnly: _qhrClient.IsOfflineMode);
             MergeCurrentRangeIntoAnalysis(startDate, endDate);
             RecalculateCurrentResults();
             if (_analysisLoadedOn is not null) RecalculateAnalysisResults();
-            HeaderStatusText.Text = "节假日同步完成";
+            HeaderStatusText.Text = _holidayService.LastStatus;
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, ex.Message, "节假日同步失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show(this, NetworkFailure.GetMessage(ex, "节假日数据源"),
+                "节假日同步失败", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         finally
         {
@@ -2768,9 +2810,14 @@ public partial class MainWindow : Window
             }
             await LoadSelectedRangeAsync(cancellationToken);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             // 新日期替代旧日期时属于正常防抖流程。
+        }
+        catch (Exception ex)
+        {
+            HeaderStatusText.Text = "无法读取所选月份";
+            MessageBox.Show(this, GetFriendlyDataError(ex), "无法读取数据", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
@@ -2782,7 +2829,8 @@ public partial class MainWindow : Window
         var cachedTask = _qhrClient.LoadCachedAttendanceAsync(startDate, endDate, cancellationToken);
         var calendarStart = new DateOnly(startDate.Year, 1, 1);
         var calendarEnd = new DateOnly(endDate.Year, 12, 31);
-        var calendarTask = _holidayService.GetCalendarAsync(calendarStart, calendarEnd, false);
+        var calendarTask = _holidayService.GetCalendarAsync(
+            calendarStart, calendarEnd, cancellationToken: cancellationToken, useCacheOnly: true);
         await Task.WhenAll(cachedTask, calendarTask);
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -2792,7 +2840,8 @@ public partial class MainWindow : Window
             await RefreshDataAsync(
                 false,
                 refreshRecentMonths: false,
-                busyStatus: $"{startDate:yyyy-MM} 本地无完整数据，正在从 QHR 补取…");
+                busyStatus: $"{startDate:yyyy-MM} 本地无完整数据，正在从 QHR 补取…",
+                cancellationToken: cancellationToken);
             return;
         }
 
@@ -3254,7 +3303,7 @@ public partial class MainWindow : Window
             _lastCalendar = await _holidayService.GetCalendarAsync(
                 new DateOnly(startDate.Year, 1, 1),
                 new DateOnly(endDate.Year, 12, 31),
-                false);
+                useCacheOnly: true);
             RecalculateCurrentResults();
         }
 
@@ -3265,7 +3314,7 @@ public partial class MainWindow : Window
         _analysisCalendar = await _holidayService.GetCalendarAsync(
             analysisStart,
             new DateOnly(today.Year, 12, 31),
-            false);
+            useCacheOnly: true);
         _analysisStartDate = analysisStart;
         _analysisLoadedOn = today;
         RecalculateAnalysisResults();
@@ -3383,12 +3432,7 @@ public partial class MainWindow : Window
 
     private static string GetFriendlyDataError(Exception exception)
     {
-        var message = exception.GetBaseException().Message;
-        if (message.Contains("MCHRID", StringComparison.OrdinalIgnoreCase) || message.Contains("401"))
-        {
-            return "QHR 会话已失效，请退出后重新登录。";
-        }
-        return message;
+        return NetworkFailure.GetMessage(exception, "数据服务");
     }
 
     private sealed record GoalProgressSnapshot(

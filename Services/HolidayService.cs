@@ -13,15 +13,22 @@ public sealed class HolidayService : IDisposable
         WriteIndented = true
     };
 
-    private readonly SettingsService _settingsService;
+    private readonly string _cacheDirectory;
     private readonly AppSettings _settings;
-    private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(20) };
+    private readonly HttpClient _httpClient;
 
     public HolidayService(SettingsService settingsService, AppSettings settings)
+        : this(settingsService.HolidayCacheDirectory, settings,
+            new HttpClient { Timeout = TimeSpan.FromSeconds(20) })
     {
-        _settingsService = settingsService;
+    }
+
+    internal HolidayService(string cacheDirectory, AppSettings settings, HttpClient httpClient)
+    {
+        _cacheDirectory = cacheDirectory;
         _settings = settings;
-        Directory.CreateDirectory(_settingsService.HolidayCacheDirectory);
+        _httpClient = httpClient;
+        Directory.CreateDirectory(_cacheDirectory);
         _httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("QHR-Overtime", "1.0"));
     }
 
@@ -31,13 +38,15 @@ public sealed class HolidayService : IDisposable
         DateOnly startDate,
         DateOnly endDate,
         bool forceSync = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool useCacheOnly = false)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var result = new Dictionary<DateOnly, HolidayInfo>();
         var status = new List<string>();
         for (var year = startDate.Year; year <= endDate.Year; year++)
         {
-            var (items, message) = await LoadOrSyncYearAsync(year, forceSync, cancellationToken);
+            var (items, message) = await LoadOrSyncYearAsync(year, forceSync, useCacheOnly, cancellationToken);
             status.Add(message);
             foreach (var item in items.Where(item => item.Date >= startDate && item.Date <= endDate))
             {
@@ -51,15 +60,18 @@ public sealed class HolidayService : IDisposable
     private async Task<(IReadOnlyList<HolidayInfo> Items, string Message)> LoadOrSyncYearAsync(
         int year,
         bool forceSync,
+        bool useCacheOnly,
         CancellationToken cancellationToken)
     {
         var cachePath = GetCachePath(year);
         var cacheIsFresh = File.Exists(cachePath) &&
                            File.GetLastWriteTime(cachePath).Date == DateTime.Today;
-        if (!forceSync && (!_settings.AutoSyncHolidays || cacheIsFresh))
+        if (useCacheOnly || (!forceSync && (!_settings.AutoSyncHolidays || cacheIsFresh)))
         {
             var cached = await ReadCacheAsync(cachePath, cancellationToken);
-            return (cached, $"{year} 年：本地缓存");
+            return (cached, cached.Count > 0
+                ? $"{year} 年：本地缓存"
+                : $"{year} 年：无本地节假日缓存，暂按普通周末判断");
         }
 
         try
@@ -75,7 +87,8 @@ public sealed class HolidayService : IDisposable
                         merged[item.Date] = item;
                     }
                 }
-                catch when (sourceYear == year + 1)
+                catch (Exception ex) when (sourceYear == year + 1 &&
+                                           !NetworkFailure.IsCallerCancellation(ex, cancellationToken))
                 {
                     // 下一年度文件只用于覆盖可能跨年的国务院安排，尚未发布时不影响当前年度。
                 }
@@ -90,14 +103,16 @@ public sealed class HolidayService : IDisposable
             await WriteCacheAsync(cachePath, items, cancellationToken);
             return (items, $"{year} 年：已在线更新 {items.Length} 条");
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (!NetworkFailure.IsCallerCancellation(ex, cancellationToken))
         {
             var cached = await ReadCacheAsync(cachePath, cancellationToken);
+            var reason = NetworkFailure.GetMessage(ex, "节假日数据源");
             if (cached.Count > 0)
             {
-                return (cached, $"{year} 年：在线更新失败，已使用缓存");
+                return (cached, $"{year} 年：{reason} 已使用本地缓存");
             }
-            return (Array.Empty<HolidayInfo>(), $"{year} 年：无缓存，按普通周末判断（{ex.Message}）");
+            return (Array.Empty<HolidayInfo>(),
+                $"{year} 年：{reason} 无本地缓存，暂按普通周末判断");
         }
     }
 
@@ -129,12 +144,14 @@ public sealed class HolidayService : IDisposable
                 }
                 return result;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!NetworkFailure.IsCallerCancellation(ex, cancellationToken))
             {
                 lastError = ex;
             }
         }
-        throw new InvalidOperationException(lastError?.Message ?? "没有可用的节假日数据源");
+        throw new InvalidOperationException(lastError is null
+            ? "没有可用的节假日数据源"
+            : NetworkFailure.GetMessage(lastError, "节假日数据源"), lastError);
     }
 
     private IEnumerable<string> BuildSourceUrls(int year)
@@ -159,7 +176,7 @@ public sealed class HolidayService : IDisposable
             var result = await JsonSerializer.DeserializeAsync<List<HolidayInfo>>(stream, JsonOptions, cancellationToken);
             return result is null ? Array.Empty<HolidayInfo>() : result;
         }
-        catch
+        catch (Exception ex) when (!NetworkFailure.IsCallerCancellation(ex, cancellationToken))
         {
             return Array.Empty<HolidayInfo>();
         }
@@ -179,7 +196,7 @@ public sealed class HolidayService : IDisposable
     }
 
     private string GetCachePath(int year) =>
-        Path.Combine(_settingsService.HolidayCacheDirectory, $"{year}.json");
+        Path.Combine(_cacheDirectory, $"{year}.json");
 
     public void Dispose() => _httpClient.Dispose();
 }
