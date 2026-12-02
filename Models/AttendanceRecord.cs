@@ -9,8 +9,20 @@ public sealed class AttendanceRecord
     public double LeaveHours { get; init; }
     public IReadOnlyList<LeaveEntry> LeaveEntries { get; init; } = Array.Empty<LeaveEntry>();
     public double DelayedDeductionMinutes { get; init; }
+    public IReadOnlyList<DelayedDeductionEntry> DelayedDeductions { get; init; } = [];
+    public bool DelaySyncIncomplete { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public double UnverifiedDelayMinutes => Math.Max(0, DelayedDeductionMinutes - DelayedDeductions.Sum(item => item.Minutes)) +
+        DelayedDeductions.Where(item => !item.HasRange).Sum(item => item.Minutes);
     public double QhrMealAllowanceCount { get; init; }
     public string ShiftName { get; init; } = string.Empty;
+}
+
+public sealed record DelayedDeductionEntry(string RecordId, DateTime? Start, DateTime? End, double Minutes)
+{
+    public bool TimeOnlyRange { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasRange => Start.HasValue && End > Start;
 }
 
 public enum LeaveKind

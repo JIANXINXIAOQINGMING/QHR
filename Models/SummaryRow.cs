@@ -11,6 +11,7 @@ public sealed class SummaryRow
     public double EquivalentDays => Math.Round(TotalHours / 8d, 2, MidpointRounding.AwayFromZero);
     public double DelayDeductedHours { get; init; }
     public double LeaveHours { get; init; }
+    public double UnclassifiedAbsenceHours { get; init; }
     public double PersonalLeaveHours { get; init; }
     public double AnnualLeaveHours { get; init; }
     public double LeaveDeductedHours { get; init; }
@@ -25,6 +26,7 @@ public sealed class SummaryRow
         MidpointRounding.AwayFromZero);
     public decimal GrossOvertimePay { get; init; }
     public decimal UncappedOvertimePay { get; init; }
+    public decimal LeaveDeductedPay => GrossOvertimePay - UncappedOvertimePay;
     public decimal CapDeductedPay { get; init; }
     public decimal OvertimePay { get; init; }
     public int MealAllowanceCount { get; init; }

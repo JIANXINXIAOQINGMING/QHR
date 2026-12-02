@@ -706,6 +706,8 @@ public sealed class DataBackupService
         Math.Abs(left.LeaveHours - right.LeaveHours) < 0.0001 &&
         JsonEquals(left.LeaveEntries, right.LeaveEntries) &&
         Math.Abs(left.DelayedDeductionMinutes - right.DelayedDeductionMinutes) < 0.0001 &&
+        left.DelayedDeductions.SequenceEqual(right.DelayedDeductions) &&
+        left.DelaySyncIncomplete == right.DelaySyncIncomplete &&
         Math.Abs(left.QhrMealAllowanceCount - right.QhrMealAllowanceCount) < 0.0001 &&
         string.Equals(left.ShiftName, right.ShiftName, StringComparison.Ordinal);
 

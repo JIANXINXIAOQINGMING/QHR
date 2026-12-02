@@ -267,7 +267,7 @@ public sealed class QhrClient : IDisposable
         var summaryByDate = summaryRecords
             .GroupBy(item => item.Date)
             .ToDictionary(group => group.Key, group => group.Last());
-        IReadOnlyDictionary<DateOnly, double> delayedDeductionsByDate;
+        DelaySyncResult delaySync;
         IReadOnlyDictionary<DateOnly, IReadOnlyList<LeaveEntry>> approvedLeavesByDate;
         var approvalCurrentMonth = new DateOnly(DateTime.Today.Year, DateTime.Today.Month, 1);
         var approvalOnlineStart = refreshRecentMonths
@@ -288,17 +288,27 @@ public sealed class QhrClient : IDisposable
         var approvalRangeText = refreshRecentMonths
             ? "本月与上月"
             : $"{approvalOnlineStart:yyyy-MM} 至 {approvalOnlineEnd:yyyy-MM}";
+        var pendingDates = cachedRecords.Where(item => item.UnverifiedDelayMinutes > 0.0001 || item.DelaySyncIncomplete)
+            .Select(item => item.Date).ToHashSet();
+        bool InOnlineRange(DateOnly date) => date >= approvalOnlineStart && date <= approvalOnlineEnd;
+        // QHR 可能已清理旧审批。查询历史用于补充，不能因服务器不再返回就抹除本地档案。
+        bool IsRecent(DateOnly date) => InOnlineRange(date) && date >= approvalCurrentMonth.AddMonths(-1);
+        bool IsRequested(DateOnly date) => InOnlineRange(date) || pendingDates.Contains(date);
         try
         {
-            progress?.Report($"正在读取 {approvalRangeText} 已完成的延时工时抵扣申请…");
-            delayedDeductionsByDate = await FetchDelayedDeductionsAsync(
+            progress?.Report(pendingDates.Count == 0 ? $"正在读取 {approvalRangeText} 已完成的延时工时抵扣申请…" :
+                "正在核对延时工时抵扣，并补齐本地档案缺少的起止时间…");
+            delaySync = await FetchDelayedDeductionsAsync(
                 approvalOnlineStart,
                 approvalOnlineEnd,
+                pendingDates,
                 cancellationToken);
+            if (!delaySync.CompleteList || delaySync.Failures.Count > 0)
+                syncWarnings.Add("延时审批未全部核实：成功的记录已更新，其余保留缓存待重试");
         }
         catch (Exception ex) when (!NetworkFailure.IsCallerCancellation(ex, cancellationToken))
         {
-            delayedDeductionsByDate = new Dictionary<DateOnly, double>();
+            delaySync = new(new Dictionary<DateOnly, DelayedDeductionEntry[]>(), false, []);
             var warning = $"{NetworkFailure.GetMessage(ex, "延时工时接口")} 保留已有本地扣减记录，恢复网络后可再次刷新";
             syncWarnings.Add(warning);
             progress?.Report(warning);
@@ -327,7 +337,8 @@ public sealed class QhrClient : IDisposable
 
         var freshRecords = cardsByDate.Keys
             .Concat(summaryByDate.Keys)
-            .Concat(delayedDeductionsByDate.Keys)
+            .Concat(delaySync.Entries.Keys)
+            .Concat(cachedRecords.Where(item => IsRequested(item.Date)).Select(item => item.Date))
             .Concat(approvedLeavesByDate.Keys)
             .Distinct()
             .OrderBy(date => date)
@@ -336,6 +347,7 @@ public sealed class QhrClient : IDisposable
                 var times = cardsByDate.GetValueOrDefault(date) ?? Array.Empty<DateTime>();
                 var summary = summaryByDate.GetValueOrDefault(date);
                 var leaveEntries = approvedLeavesByDate.GetValueOrDefault(date) ?? Array.Empty<LeaveEntry>();
+                var delays = delaySync.Entries.GetValueOrDefault(date) ?? [];
                 var approvedLeaveHours = leaveEntries.Sum(item => Math.Max(0, item.Hours));
                 return new AttendanceRecord
                 {
@@ -350,14 +362,18 @@ public sealed class QhrClient : IDisposable
                         date < today ? Math.Max(0, summary?.LeaveHours ?? 0) : 0,
                         approvedLeaveHours),
                     LeaveEntries = leaveEntries,
-                    DelayedDeductionMinutes = Math.Max(0, delayedDeductionsByDate.GetValueOrDefault(date)),
+                    DelayedDeductionMinutes = delays.Sum(item => item.Minutes),
+                    DelayedDeductions = delays,
+                    DelaySyncIncomplete = IsRequested(date) && !delaySync.IsCompleteFor(date),
                     QhrMealAllowanceCount = Math.Max(0, summary?.MealAllowanceCount ?? 0),
                     ShiftName = summary?.ShiftName ?? string.Empty
                 };
             })
             .ToArray();
 
-        var mergedRecords = MergeAttendanceRecords(cachedRecords, freshRecords);
+        var mergedRecords = MergeAttendanceRecords(cachedRecords, freshRecords,
+            date => IsRecent(date) && delaySync.IsCompleteFor(date), IsRequested,
+            date => IsRecent(date) && leaveApprovalSyncSucceeded, summaryByDate.ContainsKey);
         if (_attendanceCache is not null)
         {
             progress?.Report("正在加密保存本地考勤档案…");
@@ -410,7 +426,11 @@ public sealed class QhrClient : IDisposable
 
     private static IReadOnlyList<AttendanceRecord> MergeAttendanceRecords(
         IEnumerable<AttendanceRecord> cachedRecords,
-        IEnumerable<AttendanceRecord> freshRecords)
+        IEnumerable<AttendanceRecord> freshRecords,
+        Func<DateOnly, bool> replaceDelays,
+        Func<DateOnly, bool> requested,
+        Func<DateOnly, bool> replaceLeaves,
+        Func<DateOnly, bool> hasSummary)
     {
         var merged = cachedRecords
             .GroupBy(item => item.Date)
@@ -426,12 +446,23 @@ public sealed class QhrClient : IDisposable
             var cardTimes = fresh.CardTimes.Count > 0
                 ? fresh.CardTimes.OrderBy(item => item).ToArray()
                 : cached.CardTimes.OrderBy(item => item).ToArray();
-            var leaveHours = fresh.LeaveHours > 0
-                ? fresh.LeaveHours
-                : cached.LeaveHours;
-            var leaveEntries = fresh.LeaveEntries.Count > 0
+            var leaveEntries = fresh.LeaveEntries.Count > 0 || replaceLeaves(fresh.Date)
                 ? fresh.LeaveEntries
                 : cached.LeaveEntries;
+            // 仅刷新审批时，不能把未重读的考勤汇总缺勤当作 0。
+            var cachedReported = cached.LeaveHours > cached.LeaveEntries.Sum(item => item.Hours) + 0.0001
+                ? cached.LeaveHours : 0;
+            var leaveHours = Math.Max(leaveEntries.Sum(item => item.Hours),
+                hasSummary(fresh.Date) ? fresh.LeaveHours : Math.Max(cachedReported, fresh.LeaveHours));
+            var authoritative = replaceDelays(fresh.Date);
+            var incoming = fresh.DelayedDeductions.Select(entry => entry.HasRange ? entry :
+                cached.DelayedDeductions.FirstOrDefault(old => old.RecordId == entry.RecordId && old.HasRange &&
+                    old.Minutes == entry.Minutes) ?? entry);
+            var delays = MergeDelayedDeductions(authoritative ? incoming : cached.DelayedDeductions.Concat(incoming));
+            var total = delays.Sum(item => item.Minutes);
+            // 没有行 ID 的历史分钟无法映射到具体申请。只补回部分时保留差额，不能假定撤销。
+            if (!authoritative || (delays.Length > 0 && cached.UnverifiedDelayMinutes > 0))
+                total = Math.Max(total, cached.DelayedDeductionMinutes);
             merged[fresh.Date] = new AttendanceRecord
             {
                 Date = fresh.Date,
@@ -440,9 +471,9 @@ public sealed class QhrClient : IDisposable
                 CardTimes = cardTimes,
                 LeaveHours = Math.Max(0, leaveHours),
                 LeaveEntries = leaveEntries.ToArray(),
-                DelayedDeductionMinutes = fresh.DelayedDeductionMinutes > 0
-                    ? fresh.DelayedDeductionMinutes
-                    : cached.DelayedDeductionMinutes,
+                DelayedDeductionMinutes = total,
+                DelayedDeductions = delays,
+                DelaySyncIncomplete = requested(fresh.Date) ? fresh.DelaySyncIncomplete : cached.DelaySyncIncomplete,
                 QhrMealAllowanceCount = fresh.QhrMealAllowanceCount > 0
                     ? fresh.QhrMealAllowanceCount
                     : cached.QhrMealAllowanceCount,
@@ -455,9 +486,21 @@ public sealed class QhrClient : IDisposable
         return merged.Values.OrderBy(item => item.Date).ToArray();
     }
 
-    private async Task<IReadOnlyDictionary<DateOnly, double>> FetchDelayedDeductionsAsync(
+    private static DelayedDeductionEntry[] MergeDelayedDeductions(IEnumerable<DelayedDeductionEntry> entries) =>
+        entries.GroupBy(item => item.RecordId, StringComparer.Ordinal)
+            .Select(group => group.LastOrDefault(item => item.HasRange) ?? group.Last())
+            .OrderBy(item => item.Start).ThenBy(item => item.RecordId, StringComparer.Ordinal).ToArray();
+
+    private sealed record DelaySyncResult(IReadOnlyDictionary<DateOnly, DelayedDeductionEntry[]> Entries,
+        bool CompleteList, IReadOnlyList<DateOnly?> Failures)
+    {
+        public bool IsCompleteFor(DateOnly date) => CompleteList && !Failures.Contains(null) && !Failures.Contains(date);
+    }
+
+    private async Task<DelaySyncResult> FetchDelayedDeductionsAsync(
         DateOnly startDate,
         DateOnly endDate,
+        IReadOnlySet<DateOnly> pendingDates,
         CancellationToken cancellationToken)
     {
         var treePayload = JsonSerializer.Serialize(new
@@ -477,71 +520,109 @@ public sealed class QhrClient : IDisposable
             }
         }
 
-        var listPayload = JsonSerializer.Serialize(new
-        {
-            searchcols = string.Empty,
-            order = "desc",
-            limit = 500,
-            offset = 0,
-            total = 0,
-            editType = 0,
-            form = new
-            {
-                appParam = new { TREEID = 49 },
-                appFnKey = "SW0104",
-                formData = new
-                {
-                    SW0101 = new
-                    {
-                        fnparam = new { },
-                        data = new[] { delayFlowNode },
-                        old = Array.Empty<object>(),
-                        bnparam = new { }
-                    }
-                }
-            }
-        });
-        var listPath = $"ajax/function/glist!{WorkflowAuthKey}.{WorkflowListFormId}";
-        var listBody = await PostJsonAsync(listPath, listPayload, true, cancellationToken);
         var candidates = new List<DelayedApprovalCandidate>();
-        using (var listDocument = JsonDocument.Parse(listBody))
-        {
-            CollectDelayedApprovalCandidates(listDocument.RootElement, candidates);
-        }
+        var completeList = await ReadWorkflowPagesAsync(49, delayFlowNode,
+            root => CollectDelayedApprovalCandidates(root, candidates), cancellationToken);
 
+        bool IsRequested(DateOnly date) => date >= startDate && date <= endDate || pendingDates.Contains(date);
         var relevantCandidates = candidates
-            .Where(item => item.DateHint is null ||
-                           item.DateHint.Value >= startDate && item.DateHint.Value <= endDate)
-            .GroupBy(item => item.AuthKey, StringComparer.Ordinal)
-            .Select(group => group.First())
-            .ToArray();
+            .Where(item => item.DateHint is null || IsRequested(item.DateHint.Value))
+            .DistinctBy(item => item.AuthKey).ToArray();
         using var gate = new SemaphoreSlim(4, 4);
-        var detailTasks = relevantCandidates.Select(async candidate =>
+        var details = await Task.WhenAll(relevantCandidates.Select(async candidate =>
         {
             await gate.WaitAsync(cancellationToken);
             try
             {
-                return await FetchDelayedDeductionDetailAsync(candidate.AuthKey, cancellationToken);
+                var rows = await FetchDelayedDeductionDetailAsync(candidate.AuthKey, cancellationToken);
+                return (Rows: rows, Failed: rows.Count == 0, candidate.DateHint);
             }
-            finally
+            catch (Exception ex) when (!NetworkFailure.IsCallerCancellation(ex, cancellationToken))
             {
-                gate.Release();
+                return (Rows: (IReadOnlyList<DelayedDeduction>)[], Failed: true, candidate.DateHint);
             }
-        }).ToArray();
-        var detailResults = await Task.WhenAll(detailTasks);
+            finally { gate.Release(); }
+        }));
+        return new(details.SelectMany(item => item.Rows).Where(item => IsRequested(item.Date))
+            .GroupBy(item => item.Date).ToDictionary(group => group.Key,
+                group => MergeDelayedDeductions(group.Select(item => item.Entry))),
+            completeList, details.Where(item => item.Failed).Select(item => item.DateHint).Distinct().ToArray());
+    }
 
-        return detailResults
-            .SelectMany(item => item)
-            .Where(item => item.Date >= startDate && item.Date <= endDate && item.Minutes > 0)
-            .GroupBy(item => item.Date)
-            .ToDictionary(
-                group => group.Key,
-                group => Math.Round(group
-                    .GroupBy(item => string.IsNullOrWhiteSpace(item.RecordId)
-                        ? $"{item.Date:yyyy-MM-dd}:{item.Minutes:0.####}"
-                        : item.RecordId,
-                        StringComparer.Ordinal)
-                    .Sum(item => item.First().Minutes), 2, MidpointRounding.AwayFromZero));
+    private async Task<bool> ReadWorkflowPagesAsync(int treeId, JsonElement node, Action<JsonElement> collect,
+        CancellationToken cancellationToken)
+    {
+        const int pageSize = 500;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var offset = 0; ; )
+        {
+            var listPayload = JsonSerializer.Serialize(new
+            {
+                searchcols = string.Empty,
+                order = "desc",
+                limit = pageSize,
+                offset,
+                total = 0,
+                editType = 0,
+                form = new
+                {
+                    appParam = new { TREEID = treeId },
+                    appFnKey = "SW0104",
+                    formData = new
+                    {
+                        SW0101 = new
+                        {
+                            fnparam = new { },
+                            data = new[] { node },
+                            old = Array.Empty<object>(),
+                            bnparam = new { }
+                        }
+                    }
+                }
+            });
+            var listPath = $"ajax/function/glist!{WorkflowAuthKey}.{WorkflowListFormId}";
+            try
+            {
+                using var doc = JsonDocument.Parse(await PostJsonAsync(listPath, listPayload, true, cancellationToken));
+                var root = doc.RootElement;
+                if (!TryReadWorkflowPage(root, out var rows, out var total))
+                {
+                    collect(root); // 未知包装可以提取有效行，但不能据此清空缓存。
+                    return false;
+                }
+                var count = rows.GetArrayLength();
+                if (count == 0) return total is null || offset >= total;
+                if (!seen.Add(rows.GetRawText())) return false;
+                collect(rows);
+                if (rows.EnumerateArray().Any(row => row.ValueKind != JsonValueKind.Object ||
+                    !HasProperty(row, "FLOWID") || !TryGetString(row, "STATUS", out var status) ||
+                    IsCompletedStatus(status) && !TryGetString(row, "AUTHKEY", out _))) return false;
+                offset += count;
+                if (total is int size ? offset >= size : count < pageSize) return true;
+            }
+            catch (Exception ex) when (offset > 0 && !NetworkFailure.IsCallerCancellation(ex, cancellationToken))
+            {
+                return false; // 已完成的页仍可使用。
+            }
+        }
+    }
+
+    private static bool TryReadWorkflowPage(JsonElement root, out JsonElement rows, out int? total)
+    {
+        rows = root;
+        total = null;
+        if (root.ValueKind == JsonValueKind.Array) return true;
+        if (root.ValueKind != JsonValueKind.Object) return false;
+        if (TryGetProperty(root, "success", out var success) && string.Equals(success.ToString(), "false", StringComparison.OrdinalIgnoreCase)) return false;
+        if ((TryGetDouble(root, "total", out var size) || TryGetDouble(root, "totalCount", out size)) &&
+            size >= 0 && size <= int.MaxValue) total = (int)size;
+        foreach (var name in new[] { "rows", "list", "items", "records", "data", "result" })
+        {
+            if (!TryGetProperty(root, name, out var child) || !TryReadWorkflowPage(child, out rows, out var nestedTotal)) continue;
+            total ??= nestedTotal;
+            return true;
+        }
+        return false;
     }
 
     private async Task<ApprovedLeaveFetchResult> FetchApprovedLeavesByDateAsync(
@@ -566,40 +647,9 @@ public sealed class QhrClient : IDisposable
             }
         }
 
-        var listPayload = JsonSerializer.Serialize(new
-        {
-            searchcols = string.Empty,
-            order = "desc",
-            limit = 500,
-            offset = 0,
-            total = 0,
-            editType = 0,
-            form = new
-            {
-                appParam = new { TREEID = 7 },
-                appFnKey = "SW0104",
-                formData = new
-                {
-                    SW0101 = new
-                    {
-                        fnparam = new { },
-                        data = new[] { leaveFlowNode },
-                        old = Array.Empty<object>(),
-                        bnparam = new { }
-                    }
-                }
-            }
-        });
-        var listPath = $"ajax/function/glist!{WorkflowAuthKey}.{WorkflowListFormId}";
-        var listBody = await PostJsonAsync(listPath, listPayload, true, cancellationToken);
         var candidates = new List<WorkflowApprovalCandidate>();
-        using (var listDocument = JsonDocument.Parse(listBody))
-        {
-            CollectWorkflowApprovalCandidates(
-                listDocument.RootElement,
-                LeaveApplicationFlowId,
-                candidates);
-        }
+        var completeList = await ReadWorkflowPagesAsync(7, leaveFlowNode,
+            root => CollectWorkflowApprovalCandidates(root, LeaveApplicationFlowId, candidates), cancellationToken);
 
         var relevantCandidates = candidates
             .Where(item => item.DateHint is null ||
@@ -664,7 +714,7 @@ public sealed class QhrClient : IDisposable
                     .ToArray());
         return new ApprovedLeaveFetchResult(
             leavesByDate,
-            detailResults.All(item => !item.HadUnresolvedType));
+            completeList && detailResults.All(item => !item.HadUnresolvedType));
     }
 
     private async Task<IReadOnlyList<ApprovedLeave>> FetchApprovedLeaveDetailAsync(
@@ -725,7 +775,7 @@ public sealed class QhrClient : IDisposable
             cancellationToken);
         using var document = JsonDocument.Parse(body);
         var result = new List<DelayedDeduction>();
-        CollectDelayedDeductions(document.RootElement, result);
+        CollectDelayedDeductions(document.RootElement, authKey, result);
         return result;
     }
 
@@ -831,37 +881,58 @@ public sealed class QhrClient : IDisposable
 
     private static void CollectDelayedDeductions(
         JsonElement element,
+        string approvalKey,
         ICollection<DelayedDeduction> result)
     {
         if (element.ValueKind == JsonValueKind.Object)
         {
-            if (TryGetDouble(element, "AMOUNT", out var minutes) && minutes > 0)
+            TryGetString(element, "BEGINTIME", out var beginText);
+            TryGetString(element, "ENDTIME", out var endText);
+            if ((TryGetString(element, "SHIFTTERM", out var shiftText) && TryParseDate(shiftText, out var date)) ||
+                (!TimeOnly.TryParse(beginText, CultureInfo.InvariantCulture, out _) && TryParseDate(beginText, out date)))
             {
-                var dateText = TryGetString(element, "SHIFTTERM", out var shiftTerm)
-                    ? shiftTerm
-                    : TryGetString(element, "BEGINTIME", out var beginTime)
-                        ? beginTime
-                        : string.Empty;
-                if (TryParseDate(dateText, out var date))
+                var start = ReadApprovalTime(beginText, date);
+                var end = ReadApprovalTime(endText, start is DateTime first ? DateOnly.FromDateTime(first) : date);
+                var startIsTime = TimeOnly.TryParse(beginText, CultureInfo.InvariantCulture, out var beginClock);
+                var endIsTime = TimeOnly.TryParse(endText, CultureInfo.InvariantCulture, out _);
+                if (startIsTime && !endIsTime && end is DateTime datedEnd)
                 {
-                    var recordId = TryGetString(element, "ID", out var id) ? id : string.Empty;
-                    result.Add(new DelayedDeduction(date, minutes, recordId));
+                    start = DateOnly.FromDateTime(datedEnd).ToDateTime(beginClock);
+                    if (start > datedEnd) start = start.Value.AddDays(-1);
+                }
+                if (start.HasValue && end < start && endIsTime)
+                    end = end.Value.AddDays(1); // 只有纯时刻才需要推断跨午夜。
+                TryGetDouble(element, "AMOUNT", out var minutes);
+                if (start.HasValue && end > start || minutes > 0)
+                {
+                    if (minutes <= 0) minutes = (end!.Value - start!.Value).TotalMinutes;
+                    var key = TryGetString(element, "ID", out var id) ? id :
+                        FormattableString.Invariant($"{approvalKey}:{date:yyyy-MM-dd}:{beginText}:{endText}:{minutes}");
+                    result.Add(new DelayedDeduction(date, new DelayedDeductionEntry(key, start, end, minutes)
+                        { TimeOnlyRange = startIsTime && endIsTime }));
                     return;
                 }
             }
 
             foreach (var property in element.EnumerateObject())
             {
-                CollectDelayedDeductions(property.Value, result);
+                CollectDelayedDeductions(property.Value, approvalKey, result);
             }
         }
         else if (element.ValueKind == JsonValueKind.Array)
         {
             foreach (var item in element.EnumerateArray())
             {
-                CollectDelayedDeductions(item, result);
+                CollectDelayedDeductions(item, approvalKey, result);
             }
         }
+    }
+
+    private static DateTime? ReadApprovalTime(string text, DateOnly shiftDate)
+    {
+        if (!text.Contains(':')) return null; // 只给了日期不是从零点开始。
+        if (TimeOnly.TryParse(text, CultureInfo.InvariantCulture, out var time)) return shiftDate.ToDateTime(time);
+        return TryParseDateTime(text, out var parsed) ? parsed : null;
     }
 
     private static void CollectApprovedLeaves(
@@ -878,6 +949,11 @@ public sealed class QhrClient : IDisposable
                 localKind = inheritedKind;
                 localTypeName = inheritedTypeName;
             }
+            // 有逐日明细时优先使用，不能再分摊外层汇总。
+            var before = result.Count;
+            foreach (var property in element.EnumerateObject())
+                CollectApprovedLeaves(property.Value, result, localKind, localTypeName);
+            if (result.Count != before) return;
             if (TryGetDouble(element, "AMOUNT", out var hours) && hours > 0 &&
                 TryGetString(element, "BEGINTIME", out var beginText) &&
                 TryParseDateTime(beginText, out var beginTime))
@@ -893,10 +969,6 @@ public sealed class QhrClient : IDisposable
                 return;
             }
 
-            foreach (var property in element.EnumerateObject())
-            {
-                CollectApprovedLeaves(property.Value, result, localKind, localTypeName);
-            }
         }
         else if (element.ValueKind == JsonValueKind.Array)
         {
@@ -991,12 +1063,27 @@ public sealed class QhrClient : IDisposable
         }
         if (dates.Count == 0) dates.Add(startDate);
 
+        // 没有逐日明细的跨日汇总，按起止时间与常规工作时段的交集分配审批总数。
+        var weights = dates.Select(day =>
+        {
+            double HoursIn(int from, int to)
+            {
+                var start = day.ToDateTime(new TimeOnly(from, 0));
+                var end = day.ToDateTime(new TimeOnly(to, 0));
+                if (beginTime > start) start = beginTime;
+                if (endTime is DateTime stop && stop < end) end = stop;
+                return Math.Max(0, (end - start).TotalHours);
+            }
+            return HoursIn(9, 12) + HoursIn(13, 18);
+        }).ToArray();
+        if (weights.All(hours => hours == 0)) Array.Fill(weights, 1d);
+        var weight = weights.Sum();
+        var last = Array.FindLastIndex(weights, value => value > 0);
         var remaining = Math.Max(0, totalHours);
         for (var index = 0; index < dates.Count && remaining > 0; index++)
         {
             var date = dates[index];
-            var isLast = index == dates.Count - 1;
-            var capacity = isLast ? remaining : Math.Min(8d, remaining);
+            var capacity = index == last ? remaining : Math.Min(remaining, totalHours * weights[index] / weight);
             var allocated = Math.Round(Math.Max(0, capacity), 4, MidpointRounding.AwayFromZero);
             if (allocated <= 0) continue;
             result.Add(new ApprovedLeave(
@@ -1277,7 +1364,7 @@ public sealed class QhrClient : IDisposable
         double MealAllowanceCount,
         string ShiftName);
     private sealed record DelayedApprovalCandidate(string AuthKey, DateOnly? DateHint);
-    private sealed record DelayedDeduction(DateOnly Date, double Minutes, string RecordId);
+    private sealed record DelayedDeduction(DateOnly Date, DelayedDeductionEntry Entry);
     private sealed record WorkflowApprovalCandidate(
         string AuthKey,
         DateOnly? DateHint,

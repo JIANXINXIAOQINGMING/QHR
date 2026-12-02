@@ -254,6 +254,7 @@ public sealed class DailyEvidenceService
         DateOnly month,
         string outputPath,
         string monthlyCsv,
+        string settlementCsv,
         IReadOnlyDictionary<DateOnly, string> calculationDetails,
         CancellationToken cancellationToken = default)
     {
@@ -268,6 +269,7 @@ public sealed class DailyEvidenceService
                 using (var archive = new ZipArchive(fileStream, ZipArchiveMode.Create, leaveOpen: false, Encoding.UTF8))
                 {
                     var summaryEntry = archive.CreateEntry("月度加班明细.csv", CompressionLevel.Optimal);
+                    await WriteSettlementAsync(archive, "", settlementCsv);
                     await using (var entryStream = summaryEntry.Open())
                     await using (var writer = new StreamWriter(entryStream, new UTF8Encoding(true)))
                     {
@@ -329,10 +331,18 @@ public sealed class DailyEvidenceService
         }
     }
 
+    private static async Task WriteSettlementAsync(ZipArchive archive, string folder, string csv)
+    {
+        var entry = archive.CreateEntry(folder + "月度结算.csv", CompressionLevel.Optimal);
+        await using var writer = new StreamWriter(entry.Open(), new UTF8Encoding(true));
+        await writer.WriteAsync(csv);
+    }
+
     public async Task ExportYearAsync(
         int year,
         string outputPath,
         string yearlyCsv,
+        string settlementCsv,
         IReadOnlyDictionary<int, string> monthlyCsv,
         IReadOnlyDictionary<DateOnly, string> calculationDetails,
         CancellationToken cancellationToken = default)
@@ -364,6 +374,7 @@ public sealed class DailyEvidenceService
                            Encoding.UTF8))
                 {
                     var yearFolder = $"{year:0000}年/";
+                    await WriteSettlementAsync(archive, yearFolder, settlementCsv);
                     var yearlyEntry = archive.CreateEntry(yearFolder + "年度加班明细.csv", CompressionLevel.Optimal);
                     await using (var entryStream = yearlyEntry.Open())
                     await using (var writer = new StreamWriter(entryStream, new UTF8Encoding(true)))

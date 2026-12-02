@@ -1,0 +1,81 @@
+using QHR.Models;
+using QHR.Services;
+
+// dotnet run --project Tests/OvertimeRules   (pure calculation, no user data or network)
+var monday = new DateTime(2026, 8, 3);
+var saturday = monday.AddDays(5);
+var calculator = new OvertimeCalculator();
+IReadOnlyList<OvertimeRecord> Calculate(AppSettings settings, params AttendanceRecord[] days) =>
+    calculator.Calculate(days, new Dictionary<DateOnly, HolidayInfo>(), settings);
+AttendanceRecord Day(DateTime date, double start, double end, params (double From, double To)[] delays) => new()
+{
+    Date = DateOnly.FromDateTime(date), ClockIn = date.AddHours(start), ClockOut = date.AddHours(end),
+    DelayedDeductions = delays.Select((range, i) => new DelayedDeductionEntry(i.ToString(),
+        date.AddHours(range.From), date.AddHours(range.To), (range.To - range.From) * 60)).ToArray()
+};
+AttendanceRecord Leave(DateTime date, double personal, double annual = 0, double unknown = 0) => new()
+{
+    Date = DateOnly.FromDateTime(date),
+    LeaveHours = personal + annual + unknown,
+    LeaveEntries = [new() { Kind = LeaveKind.Personal, Hours = personal }, new() { Kind = LeaveKind.Annual, Hours = annual }]
+};
+static void Check(string label, bool ok)
+{
+    if (!ok) throw new Exception(label);
+    Console.WriteLine($"PASS {label}");
+}
+
+var overlap = Calculate(new(), Day(monday, 9, 23, (12, 13), (18.5, 19.5), (19.25, 20), (19.25, 20), (23, 24))).Single();
+Check("Clip to overtime, union overlapping and duplicate requests, ignore touching/outside",
+    overlap.GrossHours == 4 && overlap.DelayDeductedHours == 1 && overlap.ActualHours == 3 && overlap.GrossOvertimePay == 60);
+var late = Calculate(new(), Day(monday, 20, 22, (19, 20))).Single();
+Check("No overtime or deduction before first punch", late.ActualHours == 2 && late.DelayDeductedHours == 0);
+var night = Calculate(new(), Day(saturday, 21, 26, (20, 21.5), (23.5, 24.5), (25.5, 27))).Single();
+Check("Overnight shift clipped at both ends, meal threshold uses retained time",
+    night.ActualHours == 3 && night.GrossOvertimePay == 90 && night.MealAllowanceCount == 0);
+var rounded = Calculate(new() { RoundingMinutes = 30 }, Day(saturday, 9, 13.25, (10, 10.25))).Single();
+Check("Deduct before rounding", rounded.ActualHours == 4 && rounded.MealAllowanceCount == 1);
+var below = Calculate(new() { MinimumOvertimeHours = 1 }, Day(monday, 9, 20, (19, 19.5))).Single();
+Check("Minimum applies after deduction", below.ActualHours == 0 && below.GrossOvertimePay == 0);
+var pending = Calculate(new(), new AttendanceRecord { Date = DateOnly.FromDateTime(saturday),
+    ClockIn = saturday.AddHours(9), ClockOut = saturday.AddHours(13), DelayedDeductionMinutes = 60 }).Single();
+Check("Old minute-only data is flagged and not blindly deducted",
+    pending.ActualHours == 4 && pending.UnverifiedDelayMinutes == 60 && pending.DelayDetailText.Contains("暂未扣减"));
+
+var workingDay = Day(monday, 9, 23, (20, 21));   // 3h × 20
+var weekend = Day(saturday, 9, 13);               // 4h × 30
+var leave = Leave(monday.AddDays(1), 4, 2, 1);
+var records = Calculate(new(), workingDay, weekend, leave);
+var month = OvertimeCalculator.BuildMonthlySummary(records).Single();
+Check("Leave changes neither the daily hours, pay nor meal entitlement",
+    records[0].ActualHours == 3 && records[0].GrossOvertimePay == 60 && records[0].MealAllowance == 20 &&
+    records[1].ActualHours == 0 && records[1].GrossOvertimePay == 0 &&
+    records[2].ActualHours == 4 && records[2].GrossOvertimePay == 120 && records[2].MealAllowance == 20);
+Check("Monthly settlement deducts only personal leave across rates",
+    month.TotalHours == 7 && month.LeaveHours == 6 && month.UnclassifiedAbsenceHours == 1 && month.PersonalLeaveHours == 4 && month.LeaveDeductedHours == 4 &&
+    month.GrossOvertimePay == 180 && month.LeaveDeductedPay == 90 && month.OvertimePay == 90 && month.TotalAmount == 130);
+var disabled = OvertimeCalculator.BuildMonthlySummary(Calculate(new() { DeductLeaveFromOvertime = false }, leave, weekend)).Single();
+Check("Disabling settlement keeps leave records, pays full overtime", disabled.PersonalLeaveHours == 4 &&
+    disabled.LeaveDeductedHours == 0 && disabled.LeaveDeductedPay == 0 && disabled.OvertimePay == 120);
+var capped = OvertimeCalculator.BuildMonthlySummary(Calculate(new() { EnableOvertimePayCap = true, MonthlyOvertimePayCap = 70 },
+    workingDay, leave, weekend)).Single();
+Check("Cap is separate, applied after leave, and excludes meals", capped.LeaveDeductedPay == 90 &&
+    capped.CapDeductedPay == 20 && capped.OvertimePay == 70 && capped.MealAllowance == 40);
+var months = OvertimeCalculator.BuildMonthlySummary(Calculate(new(), workingDay, Leave(monday.AddDays(1), 8),
+    Day(new DateTime(2026, 9, 1), 9, 21)));
+Check("Excess leave neither produces negative hours nor carries to next month", months.Count == 2 &&
+    months[1].LeaveDeductedHours == 3 && months[1].PersonalLeaveHours == 8 && months[1].OvertimePay == 0 &&
+    months[0].LeaveDeductedHours == 0 && months[0].OvertimePay == 40);
+
+OvertimeRecord Overnight(bool clocksOnly) => Calculate(new(), new AttendanceRecord {
+    Date = DateOnly.FromDateTime(saturday), ClockIn = saturday.AddHours(21), ClockOut = saturday.AddHours(26),
+    DelayedDeductions = [new("night", saturday.AddMinutes(30), saturday.AddMinutes(90), 60) { TimeOnlyRange = clocksOnly }]
+}).Single();
+Check("Time-only post-midnight interval belongs to overnight shift", Overnight(true).GrossOvertimePay == 120 && Overnight(true).ActualHours == 4);
+Check("Do not move explicitly dated times to another day", Overnight(false).GrossOvertimePay == 150);
+Check("Provisional income cannot confirm a goal in the affected settlement month",
+    OvertimeCalculator.HasUnverifiedSettlement([pending, records[0]], [records[0]]) &&
+    !OvertimeCalculator.HasUnverifiedSettlement([records[0]], [records[0]]) &&
+    !OvertimeCalculator.HasUnverifiedSettlement([pending], [new() { Date = new(2026, 9, 1) }]));
+var absence = OvertimeCalculator.BuildMonthlySummary(Calculate(new(), Leave(monday, 0, 0, 8))).Single();
+Check("Unknown absence is not reported as approved leave", absence.LeaveHours == 0 && absence.UnclassifiedAbsenceHours == 8 && absence.LeaveDeductedPay == 0);

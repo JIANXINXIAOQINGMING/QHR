@@ -54,7 +54,7 @@
                                 <MenuItem Header="备份全部数据" Click="BackupAllDataMenuItem_Click" />
                                 <MenuItem Header="导入备份" Click="ImportBackupMenuItem_Click" />
                                 <Separator />
-                                <MenuItem x:Name="VersionMenuItem" Header="版本 v1.3.28" IsEnabled="False" />
+                                <MenuItem x:Name="VersionMenuItem" Header="版本 v1.3.29" IsEnabled="False" />
                                 <MenuItem Header="退出登录" Foreground="{StaticResource DangerBrush}" Click="LogoutButton_Click" />
                             </ContextMenu>
                         </Button.ContextMenu>
@@ -197,15 +197,23 @@
                                             <TextBlock x:Name="RangeText" Text="等待刷新" Style="{StaticResource MutedTextStyle}" />
                                         </StackPanel>
                                     </Border>
-                                    <Border Grid.Column="1" Style="{StaticResource GlassCardStyle}" Padding="18" Margin="0,0,12,0">
+                                    <Button Grid.Column="1" Margin="0,0,12,0" Click="MonthlySettlement_Click"
+                                            AutomationProperties.Name="查看本月加班费结算明细" ToolTip="查看当月事假、抵扣金额和封顶明细">
+                                        <Button.Template>
+                                            <ControlTemplate TargetType="Button">
+                                                <Border Style="{StaticResource GlassCardStyle}" Padding="18">
+                                                    <ContentPresenter />
+                                                </Border>
+                                            </ControlTemplate>
+                                        </Button.Template>
                                         <StackPanel>
-                                            <TextBlock Text="加班费预估" Style="{StaticResource MutedTextStyle}" />
+                                            <TextBlock Text="加班费预估 · 查看月度明细 ›" Style="{StaticResource MutedTextStyle}" />
                                             <Grid Margin="0,9,0,4">
                                                 <Grid.RowDefinitions>
                                                     <RowDefinition Height="Auto" />
                                                     <RowDefinition Height="Auto" />
                                                 </Grid.RowDefinitions>
-                                                <TextBlock Text="预估到手 / 总加班费" FontSize="11" Foreground="{StaticResource MutedBrush}" />
+                                                <TextBlock Text="实际到手 / 总加班费" FontSize="11" Foreground="{StaticResource MutedBrush}" />
                                                 <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,3,0,0">
                                                     <TextBlock x:Name="TotalAmountText" Text="¥ 0.00" FontSize="25" FontWeight="SemiBold"
                                                                Foreground="{StaticResource SuccessBrush}" />
@@ -219,7 +227,7 @@
                                                        Style="{StaticResource MutedTextStyle}" FontSize="11"
                                                        Margin="0,4,0,0" TextWrapping="Wrap" />
                                         </StackPanel>
-                                    </Border>
+                                    </Button>
                                     <Border Grid.Column="2" Style="{StaticResource GlassCardStyle}" Padding="12" Margin="0,0,12,0">
                                         <StackPanel>
                                             <TextBlock Text="加班日期数" Style="{StaticResource MutedTextStyle}" />
@@ -642,17 +650,11 @@
                                                 </DataGridTextColumn>
                                                 <DataGridTextColumn Header="原始加班" Binding="{Binding GrossDurationText}" Width="100"
                                                                     ElementStyle="{StaticResource CenteredDataGridTextStyle}" />
-                                                <DataGridTextColumn Header="延时抵扣" Binding="{Binding DelayDeductedDurationText}" Width="100"
+                                                <DataGridTextColumn Header="延时抵扣" Binding="{Binding DelayDetailText}" Width="Auto"
                                                                     ElementStyle="{StaticResource CenteredDataGridTextStyle}" />
                                                 <DataGridTextColumn Header="请假" Binding="{Binding LeaveSummaryText}" Width="155"
                                                                     ElementStyle="{StaticResource CenteredDataGridTextStyle}" />
-                                                <DataGridTextColumn Header="月度事假抵扣" Binding="{Binding LeaveDeductedDurationText}" Width="125"
-                                                                    ElementStyle="{StaticResource CenteredDataGridTextStyle}" />
-                                                <DataGridTextColumn Header="封顶前加班" Binding="{Binding HoursDurationText}" Width="105"
-                                                                    ElementStyle="{StaticResource CenteredDataGridTextStyle}" />
-                                                <DataGridTextColumn Header="封顶无效" Binding="{Binding CapExcludedDurationText}" Width="100"
-                                                                    ElementStyle="{StaticResource CenteredDataGridTextStyle}" />
-                                                <DataGridTextColumn Header="有效计费" Binding="{Binding PaidHoursDurationText}" Width="100"
+                                                <DataGridTextColumn Header="实际加班" Binding="{Binding ActualDurationText}" Width="105"
                                                                     ElementStyle="{StaticResource CenteredDataGridTextStyle}" />
                                                 <DataGridTextColumn Header="总加班费" Binding="{Binding GrossOvertimePay, StringFormat=¥ {0:N2}}" Width="105">
                                                     <DataGridTextColumn.ElementStyle>
@@ -666,13 +668,9 @@
                                                         </Style>
                                                     </DataGridTextColumn.ElementStyle>
                                                 </DataGridTextColumn>
-                                                <DataGridTextColumn Header="实际加班费" Binding="{Binding OvertimePay, StringFormat=¥ {0:N2}}" Width="110"
-                                                                    ElementStyle="{StaticResource CenteredDataGridTextStyle}" />
                                                 <DataGridTextColumn Header="餐补" Binding="{Binding MealAllowance, StringFormat=¥ {0:N2}}" Width="90"
                                                                     ElementStyle="{StaticResource CenteredDataGridTextStyle}" />
                                                 <DataGridTextColumn Header="总合计" Binding="{Binding GrossAmount, StringFormat=¥ {0:N2}}" Width="105"
-                                                                    ElementStyle="{StaticResource CenteredDataGridTextStyle}" />
-                                                <DataGridTextColumn Header="实际合计" Binding="{Binding Amount, StringFormat=¥ {0:N2}}" Width="105"
                                                                     ElementStyle="{StaticResource CenteredDataGridTextStyle}" />
                                             </DataGrid.Columns>
                                         </DataGrid>
@@ -691,6 +689,7 @@
                                                 <DataGridTextColumn Header="事假(h)" Binding="{Binding PersonalLeaveHours, StringFormat=0.##}" Width="95" />
                                                 <DataGridTextColumn Header="年假(h)" Binding="{Binding AnnualLeaveHours, StringFormat=0.##}" Width="95" />
                                                 <DataGridTextColumn Header="事假抵扣(h)" Binding="{Binding LeaveDeductedHours, StringFormat=0.##}" Width="110" />
+                                                <DataGridTextColumn Header="事假扣款" Binding="{Binding LeaveDeductedPay, StringFormat=¥ {0:N2}}" Width="105" />
                                                 <DataGridTextColumn Header="封顶无效(h)" Binding="{Binding CapExcludedHours, StringFormat=0.##}" Width="115" />
                                                 <DataGridTextColumn Header="总加班费" Binding="{Binding GrossOvertimePay, StringFormat=¥ {0:N2}}" Width="115" />
                                                 <DataGridTextColumn Header="实际加班费" Binding="{Binding OvertimePay, StringFormat=¥ {0:N2}}" Width="120" />
@@ -715,6 +714,7 @@
                                                 <DataGridTextColumn Header="事假(h)" Binding="{Binding PersonalLeaveHours, StringFormat=0.##}" Width="100" />
                                                 <DataGridTextColumn Header="年假(h)" Binding="{Binding AnnualLeaveHours, StringFormat=0.##}" Width="100" />
                                                 <DataGridTextColumn Header="事假抵扣(h)" Binding="{Binding LeaveDeductedHours, StringFormat=0.##}" Width="115" />
+                                                <DataGridTextColumn Header="事假扣款" Binding="{Binding LeaveDeductedPay, StringFormat=¥ {0:N2}}" Width="105" />
                                                 <DataGridTextColumn Header="封顶无效(h)" Binding="{Binding CapExcludedHours, StringFormat=0.##}" Width="120" />
                                                 <DataGridTextColumn Header="总加班费" Binding="{Binding GrossOvertimePay, StringFormat=¥ {0:N2}}" Width="120" />
                                                 <DataGridTextColumn Header="实际加班费" Binding="{Binding OvertimePay, StringFormat=¥ {0:N2}}" Width="125" />
@@ -840,8 +840,8 @@
                                             <StackPanel><TextBlock Text="周末 / 节假日餐补门槛" Margin="0,0,0,7" /><TextBox x:Name="NonWorkdayMealHoursTextBox" /></StackPanel>
                                         </UniformGrid>
                                         <StackPanel Orientation="Horizontal">
-                                            <CheckBox x:Name="DeductLeaveCheckBox" Content="事假按月抵扣加班（年假不抵扣）" Margin="0,0,28,0" />
-                                            <TextBlock Text="净加班可为负数；加班费最低为 0 元" Style="{StaticResource MutedTextStyle}" VerticalAlignment="Center" />
+                                            <CheckBox x:Name="DeductLeaveCheckBox" Content="事假在月度结算时抵扣加班费" Margin="0,0,28,0" />
+                                            <TextBlock Text="不改变每日加班；年假不抵扣，到手加班费最低为 0 元" Style="{StaticResource MutedTextStyle}" VerticalAlignment="Center" />
                                         </StackPanel>
                                     </StackPanel>
                                 </Border>
@@ -1230,7 +1230,7 @@
                                 <StackPanel><TextBlock Text="末卡" Style="{StaticResource MutedTextStyle}" /><TextBlock x:Name="DayDetailClockOutText" Text="--:--" FontSize="18" FontWeight="SemiBold" Margin="0,7,0,0" /></StackPanel>
                             </Border>
                             <Border Background="#58FFFFFF" CornerRadius="12" Padding="15" Margin="0,0,9,0">
-                                <StackPanel><TextBlock Text="有效计费加班" Style="{StaticResource MutedTextStyle}" /><TextBlock x:Name="DayDetailActualText" Text="0h00m" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" Margin="0,7,0,0" /></StackPanel>
+                                <StackPanel><TextBlock Text="实际加班" Style="{StaticResource MutedTextStyle}" /><TextBlock x:Name="DayDetailActualText" Text="0h00m" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" Margin="0,7,0,0" /></StackPanel>
                             </Border>
                             <Border Background="#58FFFFFF" CornerRadius="12" Padding="15">
                                 <StackPanel><TextBlock Text="餐补次数" Style="{StaticResource MutedTextStyle}" /><TextBlock x:Name="DayDetailMealCountText" Text="0 次" FontSize="18" FontWeight="SemiBold" Margin="0,7,0,0" /></StackPanel>
@@ -1248,7 +1248,7 @@
                                 <TextBlock Grid.Row="1" Text="延时工时抵扣" Margin="0,4" />
                                 <TextBlock x:Name="DayDetailDelayText" Grid.Row="1" Grid.Column="1" Text="0h00m" FontWeight="SemiBold"
                                            Margin="22,4,0,4" HorizontalAlignment="Right" TextAlignment="Right" />
-                                <TextBlock Grid.Row="2" Text="请假 / 月度抵扣" Margin="0,4" />
+                                <TextBlock Grid.Row="2" Text="当天请假记录" Margin="0,4" />
                                 <TextBlock x:Name="DayDetailLeaveText" Grid.Row="2" Grid.Column="1" Text="无" FontWeight="SemiBold"
                                            Margin="22,4,0,4" HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap" />
                                 <TextBlock Grid.Row="3" Text="封顶无效" Margin="0,4" />
@@ -1260,7 +1260,7 @@
 
                         <UniformGrid Grid.Row="3" Columns="3">
                             <StackPanel>
-                                <TextBlock Text="加班费（总 / 实际）" Style="{StaticResource MutedTextStyle}" />
+                                <TextBlock Text="当天加班费（月结前）" Style="{StaticResource MutedTextStyle}" />
                                 <TextBlock x:Name="DayDetailOvertimePayText" Text="¥ 0.00" FontSize="19" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" Margin="0,6,0,0" />
                             </StackPanel>
                             <StackPanel>
@@ -1268,7 +1268,7 @@
                                 <TextBlock x:Name="DayDetailMealPayText" Text="¥ 0.00" FontSize="19" FontWeight="SemiBold" Foreground="{StaticResource SuccessBrush}" Margin="0,6,0,0" />
                             </StackPanel>
                             <StackPanel HorizontalAlignment="Right">
-                                <TextBlock Text="当天合计（总 / 实际）" Style="{StaticResource MutedTextStyle}" HorizontalAlignment="Right" />
+                                <TextBlock Text="当天合计（含餐补）" Style="{StaticResource MutedTextStyle}" HorizontalAlignment="Right" />
                                 <TextBlock x:Name="DayDetailTotalText" Text="¥ 0.00" FontSize="21" FontWeight="SemiBold" HorizontalAlignment="Right" Margin="0,6,0,0" />
                             </StackPanel>
                         </UniformGrid>

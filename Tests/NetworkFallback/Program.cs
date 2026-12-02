@@ -17,6 +17,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Caller cancellation does not become a QHR fallback", QhrCancellationAsync),
     ("Offline QHR makes no requests", QhrOfflineAsync),
     ("Approval timeouts retain fresh cards and cached deductions", QhrApprovalTimeoutAsync),
+    ("Backfill legacy deduction intervals and retain them offline", QhrDelayBackfillAsync),
+    ("Partial approval refresh, pagination, revocation and cross-month leave", ApprovalReconciliationAsync),
     ("Holiday failure does not block the attendance refresh", CombinedRefreshAsync)
 };
 
@@ -217,11 +219,122 @@ static async Task QhrApprovalTimeoutAsync()
     var progress = new RecordedProgress();
     var result = await client.FetchAttendanceAsync(fixture.Record.Date, fixture.Record.Date, progress);
     Check(result.Count == 1 && result[0].ClockOut?.Hour == 22, "Approval timeout discarded fresh cards");
-    Check(result[0].DelayedDeductionMinutes == 30 && result[0].LeaveEntries.Count == 1, "Approval timeout erased cached deductions");
+    Check(result[0].DelayedDeductionMinutes == 30 && result[0].DelayedDeductions.Single().HasRange &&
+        result[0].LeaveEntries.Count == 1, "Approval timeout erased cached deductions");
     Check(progress.Messages.Any(item => item.Contains("延时工时接口请求超时")) &&
           progress.Messages.Any(item => item.Contains("请假申请接口请求超时")), "Approval timeout has no stage-specific explanation");
     Check(client.LastCacheStatus.Contains("延时工时接口请求超时") &&
           client.LastCacheStatus.Contains("请假申请接口请求超时"), "Final status hid the incomplete sync");
+}
+
+static async Task QhrDelayBackfillAsync()
+{
+    using var fixture = new Fixture();
+    var cache = await fixture.CreateAttendanceCacheAsync();
+    var old = fixture.Record.Date.AddMonths(-3);
+    await cache.SaveAsync([fixture.Record, new AttendanceRecord { Date = old, DelayedDeductionMinutes = 120,
+        ClockIn = old.ToDateTime(new(20, 0)), ClockOut = old.AddDays(1).ToDateTime(new(1, 0)) }]);
+    using var handler = new StubHandler((request, _) =>
+    {
+        var path = request.RequestUri!.AbsolutePath;
+        HttpResponseMessage response;
+        if (path.Contains("portal/custom"))
+        {
+            response = new(HttpStatusCode.Found);
+            response.Headers.Location = new Uri("https://qhr.invalid/sso?test=1");
+        }
+        else if (request.RequestUri.Query.Contains("test=1"))
+        {
+            response = JsonResponse(new { });
+            response.Headers.TryAddWithoutValidation("Set-Cookie", "MCHRID=test-session; Path=/");
+        }
+        else if (path.Contains("atree!")) response = JsonResponse(new[] { new { id = 49, data = new { } }, new { id = 7, data = new { } } });
+        else if (path.EndsWith(".220302") || path.EndsWith(".220398")) response = JsonResponse(Array.Empty<object>());
+        else if (path.Contains("glist!")) response = JsonResponse(new[] {
+            new { FLOWID = 49, STATUS = "完成", AUTHKEY = "sample", ABSTRACTS = $"日期 {old:yyyy-MM-dd}" } });
+        else if (path.EndsWith("formlist!sample")) response = JsonResponse(new object[] {
+            new { ID = "a", SHIFTTERM = $"{old:yyyy-MM-dd}", BEGINTIME = "23:30", ENDTIME = "00:30", AMOUNT = 60 },
+            new { ID = "b", BEGINTIME = $"{old:yyyy-MM-dd} 20:30:00", ENDTIME = $"{old:yyyy-MM-dd} 21:30:00" },
+            new { ID = "b", BEGINTIME = $"{old:yyyy-MM-dd} 20:30:00", ENDTIME = $"{old:yyyy-MM-dd} 21:30:00" } });
+        else throw new Exception($"Unexpected path: {path}");
+        return Task.FromResult(response);
+    });
+    using var online = fixture.CreateQhrClient(handler, cache);
+    await online.FetchAttendanceAsync(fixture.Record.Date, fixture.Record.Date);
+    using var offline = fixture.CreateQhrClient(handler, cache, offlineOnly: true);
+    var result = (await offline.FetchAttendanceAsync(old, old)).Single();
+    var entries = result.DelayedDeductions;
+    Check(entries.Count == 2 && entries.All(entry => entry.HasRange) && result.DelayedDeductionMinutes == 120,
+        $"Historical entries were not parsed/backfilled: {online.LastCacheStatus}");
+    Check(entries[0].Start == old.ToDateTime(new(20, 30)) && entries[1].End == old.AddDays(1).ToDateTime(new(0, 30))
+        && result.ClockOut == old.AddDays(1).ToDateTime(new(1, 0)), "Wrong shift day, overnight end, or cached punches");
+}
+
+static async Task ApprovalReconciliationAsync()
+{
+    using var fixture = new Fixture();
+    var today = fixture.Record.Date;
+    var old = today.AddMonths(-3);
+    var august = new DateOnly(2020, 8, 31); // Monday
+    var cache = new EncryptedAttendanceCache(fixture.DirectoryPath, "reconciliation-test");
+    await cache.SaveAsync([fixture.Record, new() { Date = old, DelayedDeductionMinutes = 120 },
+        new() { Date = august }]);
+    var phase = 0;
+    var sawSecondPage = false;
+    object Candidate(DateOnly date, string key, int flow = 49) => new { FLOWID = flow, STATUS = "完成",
+        AUTHKEY = key, ABSTRACTS = date.ToString("yyyy-MM-dd") };
+    using var handler = new StubHandler(async (request, token) =>
+    {
+        var path = request.RequestUri!.AbsolutePath;
+        if (path.Contains("portal/custom"))
+        {
+            var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+            redirect.Headers.Location = new Uri("https://qhr.invalid/sso?test=1");
+            return redirect;
+        }
+        if (request.RequestUri.Query.Contains("test=1"))
+        {
+            var response = JsonResponse(new { });
+            response.Headers.TryAddWithoutValidation("Set-Cookie", "MCHRID=test-session; Path=/");
+            return response;
+        }
+        if (path.Contains("atree!")) return JsonResponse(new[] { new { id = 49, data = new { } }, new { id = 7, data = new { } } });
+        if (path.EndsWith(".220302") || path.EndsWith(".220398")) return JsonResponse(Array.Empty<object>());
+        if (path.Contains("glist!"))
+        {
+            using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            var root = json.RootElement;
+            if (root.GetProperty("form").GetProperty("appParam").GetProperty("TREEID").GetInt32() == 7)
+                return JsonResponse(new[] { Candidate(august, "leave", 7) });
+            if (phase == 1) return JsonResponse(new { success = false, rows = Array.Empty<object>() });
+            if (phase == 0) return JsonResponse(new[] { Candidate(today, "night"), Candidate(old, "first"), Candidate(old, "broken") });
+            var next = root.GetProperty("offset").GetInt32() == 1;
+            sawSecondPage |= next;
+            return JsonResponse(new { total = 2, rows = new[] { Candidate(old, next ? "second" : "first") } });
+        }
+        if (path.EndsWith("!broken")) return new(HttpStatusCode.ServiceUnavailable);
+        if (path.EndsWith("!night")) return JsonResponse(new { ID = "night", SHIFTTERM = today.ToString("yyyy-MM-dd"), BEGINTIME = "00:30", ENDTIME = "01:30" });
+        if (path.EndsWith("!leave")) return JsonResponse(new { LEAVETYPE = "事假", BEGINTIME = "2020-08-31 14:00", ENDTIME = "2020-09-01 18:00", AMOUNT = 12 });
+        if (path.EndsWith("!first") || path.EndsWith("!second"))
+            return JsonResponse(new { ID = path, SHIFTTERM = old.ToString("yyyy-MM-dd"),
+                BEGINTIME = path.EndsWith("!first") ? "20:00" : "21:00", ENDTIME = path.EndsWith("!first") ? "21:00" : "22:00" });
+        throw new Exception("Unexpected mock request");
+    });
+    using var client = fixture.CreateQhrClient(handler, cache);
+    var current = (await client.FetchAttendanceAsync(today, today)).Single();
+    Check(current.DelayedDeductions.Single().TimeOnlyRange && !current.DelaySyncIncomplete, "Failed historical detail discarded a successful recent detail");
+    var saved = (await cache.LoadAsync()).ToDictionary(item => item.Date);
+    Check(saved[old].DelayedDeductionMinutes == 120 && saved[old].DelayedDeductions.Count == 1 &&
+        saved[old].UnverifiedDelayMinutes == 60 && saved[old].DelaySyncIncomplete, "Partial backfill lost pending minutes");
+    Check(saved[august].LeaveEntries.Single().Hours == 4 && saved[august.AddDays(1)].LeaveEntries.Single().Hours == 8, "Cross-month allocation was not 4h / 8h");
+    phase = 1;
+    current = (await client.FetchAttendanceAsync(today, today)).Single();
+    Check(current.DelayedDeductions.Count == 1 && current.DelaySyncIncomplete, "Error wrapper cleared a cached approval");
+    phase = 2;
+    current = (await client.FetchAttendanceAsync(today, today)).Single();
+    Check(current.DelayedDeductions.Count == 0 && current.DelayedDeductionMinutes == 0 && !current.DelaySyncIncomplete, "Confirmed revocation was not cleared");
+    var historical = (await cache.LoadAsync()).Single(item => item.Date == old);
+    Check(sawSecondPage && historical.DelayedDeductions.Count == 2 && historical.UnverifiedDelayMinutes == 0 && !historical.DelaySyncIncomplete, "Paginated retry did not resolve the historical balance");
 }
 
 static async Task CombinedRefreshAsync()
@@ -274,6 +387,7 @@ sealed class Fixture : IDisposable
         ClockOut = DateTime.Today.AddHours(21),
         CardTimes = [DateTime.Today.AddHours(9), DateTime.Today.AddHours(21)],
         DelayedDeductionMinutes = 30,
+        DelayedDeductions = [new("sample-range", DateTime.Today.AddHours(19), DateTime.Today.AddHours(19.5), 30)],
         LeaveEntries = [new LeaveEntry { Kind = LeaveKind.Personal, Hours = 1 }]
     };
 

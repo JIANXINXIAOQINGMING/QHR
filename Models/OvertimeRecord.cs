@@ -31,29 +31,29 @@ public sealed class OvertimeRecord
     public double GrossHours { get; init; }
     public string GrossDurationText => FormatDuration(GrossHours);
     public decimal GrossOvertimePay { get; set; }
-    public double DelayedHours { get; init; }
+    public double UnverifiedDelayMinutes { get; init; }
+    public bool DelaySyncIncomplete { get; init; }
+    public bool HasUnverifiedDelay => DelaySyncIncomplete || UnverifiedDelayMinutes > 0.0001;
     public double DelayDeductedHours { get; init; }
     public string DelayDeductedDurationText => FormatDuration(DelayDeductedHours);
+    public string DelayDetailText => UnverifiedDelayMinutes > 0
+        ? $"{DelayDeductedDurationText}（另有 {FormatDuration(UnverifiedDelayMinutes / 60)} 缺少起止时间，暂未扣减）"
+        : DelaySyncIncomplete ? $"{DelayDeductedDurationText}（审批未核实）" : DelayDeductedDurationText;
     public double ActualHours { get; init; }
     public string ActualDurationText => FormatDuration(ActualHours);
     public double LeaveHours { get; init; }
+    public double UnclassifiedAbsenceHours { get; init; }
     public double PersonalLeaveHours { get; init; }
     public double AnnualLeaveHours { get; init; }
     public string LeaveSummaryText { get; init; } = string.Empty;
     public double LeaveDeductedHours { get; set; }
-    public string LeaveDeductedDurationText => FormatDuration(LeaveDeductedHours);
-    public double Hours { get; set; }
-    public string HoursDurationText => FormatDuration(Hours);
+    // 只用于按费率结算月度事假和封顶。日期页面始终使用 ActualHours / GrossOvertimePay。
+    internal double SettlementHours => Math.Round(Math.Max(0, ActualHours - LeaveDeductedHours), 6);
     public decimal UncappedOvertimePay { get; set; }
     public decimal OvertimePay { get; set; }
     public decimal CapDeductedPay { get; set; }
     public double CapExcludedHours { get; set; }
     public string CapExcludedDurationText => FormatDuration(CapExcludedHours);
-    public double PaidHours => Math.Round(
-        Math.Max(0, Hours) - Math.Max(0, CapExcludedHours),
-        6,
-        MidpointRounding.AwayFromZero);
-    public string PaidHoursDurationText => FormatDuration(PaidHours);
     public decimal MealAllowance { get; set; }
     public int MealAllowanceCount { get; init; }
     public decimal GrossAmount => GrossOvertimePay + MealAllowance;

@@ -265,7 +265,7 @@ public partial class MainWindow : Window
 
         var hours = calculated.Sum(item => item.ActualHours);
         var amount = calculated.Sum(item => item.OvertimePay);
-        var grossOvertimePay = OvertimeCalculator.CalculateGrossOvertimePay(calculated);
+        var grossOvertimePay = calculated.Sum(item => item.GrossOvertimePay);
         var capDeductedPay = calculated.Sum(item => item.CapDeductedPay);
         var capExcludedHours = calculated.Sum(item => item.CapExcludedHours);
         var mealAllowanceCount = calculated.Sum(item => item.MealAllowanceCount);
@@ -285,6 +285,8 @@ public partial class MainWindow : Window
                 ? $"月度封顶 ¥ {_settings.MonthlyOvertimePayCap:N2} · 本月未超额" +
                   (_settings.ExcludeHolidayPayFromCap ? " · 节假日不占额度" : string.Empty)
                 : "未启用加班费封顶";
+        var pendingDays = calculated.Count(item => item.HasUnverifiedDelay);
+        if (pendingDays > 0) CapImpactText.Text += $" · {pendingDays} 天的延时抵扣待核实，金额暂估";
         OvertimeDaysText.Text = days.ToString(CultureInfo.InvariantCulture);
         AverageHoursText.Text = $"日均 {(days == 0 ? 0 : hours / days):0.##} 小时";
         MealAllowanceCountText.Text = mealAllowanceCount.ToString(CultureInfo.InvariantCulture);
@@ -346,7 +348,7 @@ public partial class MainWindow : Window
                 DayText = day.ToString(CultureInfo.InvariantCulture),
                 KindText = kindText,
                 HoursText = hasOvertime ? $"加班 {record!.ActualDurationText}" : string.Empty,
-                AmountText = hasOvertime ? $"加班费 ¥{record!.OvertimePay:N2}" : string.Empty,
+                AmountText = hasOvertime ? $"加班费 ¥{record!.GrossOvertimePay:N2}" : string.Empty,
                 LeaveText = hasLeave ? record!.LeaveSummaryText : string.Empty,
                 HasOvertime = hasOvertime,
                 HasLeave = hasLeave,
@@ -360,8 +362,28 @@ public partial class MainWindow : Window
         var monthRecords = recordsByDate.Values.ToArray();
         CalendarMonthSummaryText.Text = $"{month:yyyy 年 MM 月} · " +
                                         $"加班 {FormatDuration(monthRecords.Sum(item => item.ActualHours))} · " +
-                                        $"加班费 ¥{monthRecords.Sum(item => item.OvertimePay):N2} · " +
+                                        $"总加班费 ¥{monthRecords.Sum(item => item.GrossOvertimePay):N2} · " +
                                         $"餐补 {monthRecords.Sum(item => item.MealAllowanceCount)} 次";
+    }
+
+    private void MonthlySettlement_Click(object sender, RoutedEventArgs e)
+    {
+        var month = GetSelectedMonth();
+        var records = _currentCalculatedRecords.Where(item => item.Date.Year == month.Year && item.Date.Month == month.Month);
+        var summary = OvertimeCalculator.BuildMonthlySummary(records).SingleOrDefault();
+        var details = summary is null ? "本月暂无考勤记录。" :
+            $"总加班费：¥ {summary.GrossOvertimePay:N2}（加班 {FormatDuration(summary.TotalHours)}）\n\n" +
+            $"已审批请假 / 其中事假：{FormatDuration(summary.LeaveHours)} / {FormatDuration(summary.PersonalLeaveHours)}\n" +
+            $"未分类缺勤（不抵扣）：{FormatDuration(summary.UnclassifiedAbsenceHours)}\n" +
+            $"事假实际抵扣：{FormatDuration(summary.LeaveDeductedHours)} 加班，扣 ¥ {summary.LeaveDeductedPay:N2}\n" +
+            (!_settings.DeductLeaveFromOvertime ? "已关闭事假抵扣。\n" :
+                summary.PersonalLeaveHours - summary.LeaveDeductedHours > 0.0001
+                    ? $"超出本月加班的事假：{FormatDuration(summary.PersonalLeaveHours - summary.LeaveDeductedHours)}，不再扣款。\n" : "") +
+            $"封顶另扣：¥ {summary.CapDeductedPay:N2}\n\n实际到手加班费：¥ {summary.OvertimePay:N2}\n" +
+            $"餐补另计：¥ {summary.MealAllowance:N2}，未包含在上述加班费中。" +
+            (records.Any(item => item.HasUnverifiedDelay)
+                ? "\n\n部分延时审批尚未核实，以上金额为暂估。可联网刷新后再核对。" : "");
+        MessageBox.Show(this, details, $"{month:yyyy 年 MM 月} · 加班费结算明细", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
     private async void CalendarDay_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
@@ -375,23 +397,16 @@ public partial class MainWindow : Window
         DayDetailClockInText.Text = record?.ClockInText ?? "--:--";
         DayDetailClockOutText.Text = record?.ClockOutText ?? "--:--";
         DayDetailGrossText.Text = record?.GrossDurationText ?? "0h00m";
-        DayDetailDelayText.Text = record?.DelayDeductedDurationText ?? "0h00m";
-        var leaveSummary = record is null || string.IsNullOrWhiteSpace(record.LeaveSummaryText)
-            ? "无当天请假"
-            : record.LeaveSummaryText;
-        DayDetailLeaveText.Text = record is { LeaveDeductedHours: > 0 }
-            ? $"{leaveSummary} · 月度抵扣 {record.LeaveDeductedDurationText}"
-            : record is null || string.IsNullOrWhiteSpace(record.LeaveSummaryText)
-                ? "无"
-                : $"{leaveSummary} · 不抵扣";
-        DayDetailActualText.Text = record?.PaidHoursDurationText ?? "0h00m";
+        DayDetailDelayText.Text = record?.DelayDetailText ?? "0h00m";
+        DayDetailLeaveText.Text = string.IsNullOrWhiteSpace(record?.LeaveSummaryText) ? "无" : record.LeaveSummaryText;
+        DayDetailActualText.Text = record?.ActualDurationText ?? "0h00m";
         DayDetailCapText.Text = record is null
             ? "0h00m / ¥ 0.00"
             : $"{record.CapExcludedDurationText} / ¥ {record.CapDeductedPay:N2}";
         DayDetailMealCountText.Text = $"{record?.MealAllowanceCount ?? 0} 次";
-        DayDetailOvertimePayText.Text = $"¥ {record?.GrossOvertimePay ?? 0m:N2} / ¥ {record?.OvertimePay ?? 0m:N2}";
+        DayDetailOvertimePayText.Text = $"¥ {record?.GrossOvertimePay ?? 0m:N2}";
         DayDetailMealPayText.Text = $"¥ {record?.MealAllowance ?? 0m:N2}";
-        DayDetailTotalText.Text = $"¥ {record?.GrossAmount ?? 0m:N2} / ¥ {record?.Amount ?? 0m:N2}";
+        DayDetailTotalText.Text = $"¥ {record?.GrossAmount ?? 0m:N2}";
         DayDetailOvertimePayText.Foreground = record?.Kind == DayKind.Holiday
             ? (Brush)FindResource("HolidayBrush")
             : (Brush)FindResource("AccentBrush");
@@ -579,7 +594,7 @@ public partial class MainWindow : Window
                 .OrderBy(item => item.Date)
                 .ToArray();
             var detailMap = monthRecords.ToDictionary(item => item.Date, item => BuildDayExportDetails(item.Date));
-            await _dailyEvidenceService.ExportMonthAsync(month, dialog.FileName, BuildMonthExportCsv(monthRecords), detailMap);
+            await _dailyEvidenceService.ExportMonthAsync(month, dialog.FileName, BuildMonthExportCsv(monthRecords), BuildSettlementCsv(monthRecords), detailMap);
             MessageBox.Show(this, $"本月资料已导出：\n{dialog.FileName}\n\nZIP 内含月度 CSV，以及有备注或图片的每日资料。",
                 "导出完成", MessageBoxButton.OK, MessageBoxImage.Information);
         }
@@ -648,6 +663,7 @@ public partial class MainWindow : Window
                 year,
                 dialog.FileName,
                 BuildMonthExportCsv(calculated),
+                BuildSettlementCsv(calculated),
                 monthlyCsv,
                 detailMap);
             HeaderStatusText.Text = $"{year} 年加班资料已导出";
@@ -686,18 +702,13 @@ public partial class MainWindow : Window
         builder.AppendLine($"日期类型：{record?.DateTypeText ?? GetDateTypeText(date, calendar)}");
         builder.AppendLine($"首卡 / 末卡：{record?.ClockInText ?? "--:--"} / {record?.ClockOutText ?? "--:--"}");
         builder.AppendLine($"原始加班：{record?.GrossDurationText ?? "0h00m"}");
-        builder.AppendLine($"延时工时抵扣：{record?.DelayDeductedDurationText ?? "0h00m"}");
+        builder.AppendLine($"延时工时抵扣：{record?.DelayDetailText ?? "0h00m"}");
         builder.AppendLine($"实际加班：{record?.ActualDurationText ?? "0h00m"}");
         builder.AppendLine($"请假：{(string.IsNullOrWhiteSpace(record?.LeaveSummaryText) ? "无" : record.LeaveSummaryText)}");
-        builder.AppendLine($"月度事假抵扣：{record?.LeaveDeductedDurationText ?? "0h00m"}");
-        builder.AppendLine($"封顶前加班：{record?.HoursDurationText ?? "0h00m"}");
         builder.AppendLine($"封顶无效：{record?.CapExcludedDurationText ?? "0h00m"} / ¥ {record?.CapDeductedPay ?? 0m:N2}");
-        builder.AppendLine($"有效计费加班：{record?.PaidHoursDurationText ?? "0h00m"}");
-        builder.AppendLine($"总加班费：¥ {record?.GrossOvertimePay ?? 0m:N2}");
-        builder.AppendLine($"应计加班费（封顶前）：¥ {record?.UncappedOvertimePay ?? 0m:N2}");
-        builder.AppendLine($"实际加班费：¥ {record?.OvertimePay ?? 0m:N2}");
+        builder.AppendLine($"当天加班费（月结前）：¥ {record?.GrossOvertimePay ?? 0m:N2}");
         builder.AppendLine($"餐补：{record?.MealAllowanceCount ?? 0} 次 / ¥ {record?.MealAllowance ?? 0m:N2}");
-        builder.AppendLine($"当天总合计 / 实际合计：¥ {record?.GrossAmount ?? 0m:N2} / ¥ {record?.Amount ?? 0m:N2}");
+        builder.AppendLine($"当天合计（含餐补）：¥ {record?.GrossAmount ?? 0m:N2}");
         builder.AppendLine($"导出时间：{DateTime.Now:yyyy-MM-dd HH:mm:ss}");
         return builder.ToString().TrimEnd();
     }
@@ -705,7 +716,7 @@ public partial class MainWindow : Window
     private static string BuildMonthExportCsv(IReadOnlyList<OvertimeRecord> records)
     {
         var builder = new StringBuilder();
-        builder.AppendLine("日期,日期类型,首卡,末卡,原始加班,延时工时抵扣,实际加班,请假类型与时长,月度事假抵扣,封顶前加班,封顶无效加班,有效计费加班,总加班费,应计加班费,封顶少计,实际加班费,餐补次数,餐补金额,总合计,实际合计");
+        builder.AppendLine("日期,日期类型,首卡,末卡,原始加班,延时工时抵扣,实际加班,当天请假记录,加班费（月结前）,餐补次数,餐补金额,当天合计（含餐补）");
         foreach (var record in records)
         {
             builder.AppendLine(string.Join(",",
@@ -714,22 +725,22 @@ public partial class MainWindow : Window
                 EscapeCsv(record.ClockInText),
                 EscapeCsv(record.ClockOutText),
                 EscapeCsv(record.GrossDurationText),
-                EscapeCsv(record.DelayDeductedDurationText),
+                EscapeCsv(record.DelayDetailText),
                 EscapeCsv(record.ActualDurationText),
                 EscapeCsv(record.LeaveSummaryText),
-                EscapeCsv(record.LeaveDeductedDurationText),
-                EscapeCsv(record.HoursDurationText),
-                EscapeCsv(record.CapExcludedDurationText),
-                EscapeCsv(record.PaidHoursDurationText),
                 record.GrossOvertimePay.ToString("0.00", CultureInfo.InvariantCulture),
-                record.UncappedOvertimePay.ToString("0.00", CultureInfo.InvariantCulture),
-                record.CapDeductedPay.ToString("0.00", CultureInfo.InvariantCulture),
-                record.OvertimePay.ToString("0.00", CultureInfo.InvariantCulture),
                 record.MealAllowanceCount.ToString(CultureInfo.InvariantCulture),
                 record.MealAllowance.ToString("0.00", CultureInfo.InvariantCulture),
-                record.GrossAmount.ToString("0.00", CultureInfo.InvariantCulture),
-                record.Amount.ToString("0.00", CultureInfo.InvariantCulture)));
+                record.GrossAmount.ToString("0.00", CultureInfo.InvariantCulture)));
         }
+        return builder.ToString();
+    }
+
+    private static string BuildSettlementCsv(IReadOnlyList<OvertimeRecord> records)
+    {
+        var builder = new StringBuilder("月份,实际加班,总加班费,已审批请假,其中事假,未分类缺勤,实际抵扣加班,事假扣款,封顶扣款,实际到手加班费,另计餐补\r\n");
+        foreach (var row in OvertimeCalculator.BuildMonthlySummary(records).Reverse())
+            builder.AppendLine(FormattableString.Invariant($"{row.Period},{FormatDuration(row.TotalHours)},{row.GrossOvertimePay:0.00},{FormatDuration(row.LeaveHours)},{FormatDuration(row.PersonalLeaveHours)},{FormatDuration(row.UnclassifiedAbsenceHours)},{FormatDuration(row.LeaveDeductedHours)},{row.LeaveDeductedPay:0.00},{row.CapDeductedPay:0.00},{row.OvertimePay:0.00},{row.MealAllowance:0.00}"));
         return builder.ToString();
     }
 
@@ -1017,6 +1028,7 @@ public partial class MainWindow : Window
             ? GetGoalEffectiveStartDate(activeGoal)
             : comparisonStart;
         var requiredStart = effectiveGoalStart < comparisonStart ? effectiveGoalStart : comparisonStart;
+        requiredStart = new DateOnly(requiredStart.Year, requiredStart.Month, 1); // 事假和封顶按整月结算。
         if (_analysisLoadedOn == today && _analysisStartDate is not null &&
             _analysisStartDate.Value <= requiredStart)
         {
@@ -1074,8 +1086,7 @@ public partial class MainWindow : Window
         var progress = target <= 0 ? 0 : Math.Clamp((double)(effective / target * 100m), 0, 100);
         var totalHours = summary.Records.Sum(item => item.ActualHours);
         var averageHourlyRate = totalHours > 0 ? (double)earned / totalHours : 0;
-        var isReached = activeGoal is not null && target > 0 &&
-                        !string.IsNullOrWhiteSpace(activeGoal.GoalName) && effective >= target;
+        var isReached = summary.IsVerifiedAchievement;
         var canEvaluateAchievement = activeGoal is not null &&
                                      _analysisStartDate is DateOnly loadedStart &&
                                      loadedStart <= GetGoalEffectiveStartDate(activeGoal);
@@ -1097,10 +1108,11 @@ public partial class MainWindow : Window
         GoalRemainingText.Text = target <= 0
             ? "请先设置目标"
             : remaining <= 0
-                ? "目标已达成"
+                ? isReached ? "目标已达成" : "暂估已到目标，等待核实"
                 : $"还差 ¥ {remaining:N2}";
         GoalEstimatedHoursText.Text = target <= 0
             ? "填写目标名称、金额和收入计算方式后即可开始追踪"
+            : !summary.IncomeVerified ? "考勤或抵扣尚未核实；暂不庆祝或归档，请联网刷新"
             : remaining <= 0
                 ? "目标仍保持当前生效；新消费会继续从净额中扣减"
             : averageHourlyRate > 0
@@ -1124,7 +1136,7 @@ public partial class MainWindow : Window
         {
             activeGoal.ReachedAt = null;
             RefreshGoalProfiles();
-            GoalStatusText.Text = $"“{activeGoal.GoalName}”扣除最新消费后暂未达成，后续达到时会再次提示";
+            GoalStatusText.Text = summary.IncomeVerified ? $"“{activeGoal.GoalName}”按最新净额暂未达成" : "收入待核实，确认后重新判断目标";
             _ = SaveReachedStateAsync();
         }
     }
@@ -1153,7 +1165,10 @@ public partial class MainWindow : Window
             mealAllowance,
             earned,
             expenses,
-            earned - expenses);
+            earned - expenses,
+            activeGoal is not null && _analysisStartDate is DateOnly loadedStart &&
+            loadedStart <= GetGoalEffectiveStartDate(activeGoal) &&
+            !OvertimeCalculator.HasUnverifiedSettlement(_analysisRecords, scopedRecords));
     }
 
     private async Task SaveReachedStateAndCelebrateAsync(
@@ -1167,7 +1182,7 @@ public partial class MainWindow : Window
             return;
 
         var latestSummary = CalculateCurrentGoalProgress();
-        if (latestSummary.Goal?.Id != goalId || latestSummary.Effective < latestSummary.Target) return;
+        if (latestSummary.Goal?.Id != goalId || !latestSummary.IsVerifiedAchievement) return;
         ShowGoalReachedCelebration(CreateCompletedGoalSnapshot(latestSummary, reachedAt));
     }
 
@@ -1222,10 +1237,10 @@ public partial class MainWindow : Window
             await EnsureGoalDataAsync();
             var summary = CalculateCurrentGoalProgress();
             var activeGoal = summary.Goal;
-            if (activeGoal is null || summary.Target <= 0 || summary.Effective < summary.Target)
+            if (activeGoal is null || !summary.IsVerifiedAchievement)
             {
                 UpdateGoalSummary();
-                MessageBox.Show(this, "当前实际有效金额尚未达到目标，暂时不能归档。",
+                MessageBox.Show(this, summary.IncomeVerified ? "当前实际有效金额尚未达到目标，暂时不能归档。" : "目标收入尚待核实，请联网刷新后再归档。",
                     "目标尚未达成", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
@@ -1245,7 +1260,14 @@ public partial class MainWindow : Window
                     MessageBoxImage.Question) != MessageBoxResult.Yes)
                 return;
 
-            await ArchiveGoalAsync(CreateCompletedGoalSnapshot(summary));
+            var confirmed = CalculateCurrentGoalProgress();
+            if (confirmed.Goal?.Id != activeGoal.Id || !confirmed.IsVerifiedAchievement || confirmed.Effective != summary.Effective)
+            {
+                UpdateGoalSummary();
+                MessageBox.Show(this, "目标结算已变化，请重新核对后归档。", "未归档");
+                return;
+            }
+            await ArchiveGoalAsync(CreateCompletedGoalSnapshot(confirmed));
         }
         catch (Exception ex)
         {
@@ -3444,7 +3466,12 @@ public partial class MainWindow : Window
         decimal MealAllowance,
         decimal Earned,
         decimal Expenses,
-        decimal Effective);
+        decimal Effective,
+        bool IncomeVerified)
+    {
+        public bool IsVerifiedAchievement => IncomeVerified && !string.IsNullOrWhiteSpace(Goal?.GoalName) &&
+            Target > 0 && Effective >= Target;
+    }
 
     public sealed class HolidayDisplayRow
     {

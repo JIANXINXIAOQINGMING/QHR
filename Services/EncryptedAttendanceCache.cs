@@ -35,7 +35,7 @@ public sealed class EncryptedAttendanceCache
     }
 
     public string CachePath { get; }
-    private string LeaveApprovalBackfillMarkerPath => CachePath + ".leave-v2";
+    private string LeaveApprovalBackfillMarkerPath => CachePath + ".leave-v3";
     public bool NeedsLeaveApprovalBackfill =>
         File.Exists(CachePath) && !File.Exists(LeaveApprovalBackfillMarkerPath);
 
@@ -204,6 +204,8 @@ public sealed class EncryptedAttendanceCache
         public double LeaveHours { get; init; }
         public List<LeaveEntry> LeaveEntries { get; init; } = [];
         public double DelayedDeductionMinutes { get; init; }
+        public List<DelayedDeductionEntry> DelayedDeductions { get; init; } = [];
+        public bool DelaySyncIncomplete { get; init; }
         public double QhrMealAllowanceCount { get; init; }
         public string ShiftName { get; init; } = string.Empty;
 
@@ -216,6 +218,8 @@ public sealed class EncryptedAttendanceCache
             LeaveHours = record.LeaveHours,
             LeaveEntries = record.LeaveEntries.ToList(),
             DelayedDeductionMinutes = record.DelayedDeductionMinutes,
+            DelayedDeductions = record.DelayedDeductions.ToList(),
+            DelaySyncIncomplete = record.DelaySyncIncomplete,
             QhrMealAllowanceCount = record.QhrMealAllowanceCount,
             ShiftName = record.ShiftName
         };
@@ -229,6 +233,8 @@ public sealed class EncryptedAttendanceCache
             LeaveHours = LeaveHours,
             LeaveEntries = (LeaveEntries ?? []).ToArray(),
             DelayedDeductionMinutes = DelayedDeductionMinutes,
+            DelayedDeductions = (DelayedDeductions ?? []).ToArray(),
+            DelaySyncIncomplete = DelaySyncIncomplete,
             QhrMealAllowanceCount = QhrMealAllowanceCount,
             ShiftName = ShiftName
         };
