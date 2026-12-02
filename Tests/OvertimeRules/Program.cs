@@ -11,7 +11,7 @@ AttendanceRecord Day(DateTime date, double start, double end, params (double Fro
 {
     Date = DateOnly.FromDateTime(date), ClockIn = date.AddHours(start), ClockOut = date.AddHours(end),
     DelayedDeductions = delays.Select((range, i) => new DelayedDeductionEntry(i.ToString(),
-        date.AddHours(range.From), date.AddHours(range.To), (range.To - range.From) * 60)).ToArray()
+        date.AddHours(range.From), date.AddHours(range.To), (range.To - range.From) * 60) { DetailReviewed = true }).ToArray()
 };
 AttendanceRecord Leave(DateTime date, double personal, double annual = 0, double unknown = 0) => new()
 {
@@ -69,7 +69,7 @@ Check("Excess leave neither produces negative hours nor carries to next month", 
 
 OvertimeRecord Overnight(bool clocksOnly) => Calculate(new(), new AttendanceRecord {
     Date = DateOnly.FromDateTime(saturday), ClockIn = saturday.AddHours(21), ClockOut = saturday.AddHours(26),
-    DelayedDeductions = [new("night", saturday.AddMinutes(30), saturday.AddMinutes(90), 60) { TimeOnlyRange = clocksOnly }]
+    DelayedDeductions = [new("night", saturday.AddMinutes(30), saturday.AddMinutes(90), 60) { TimeOnlyRange = clocksOnly, DetailReviewed = true }]
 }).Single();
 Check("Time-only post-midnight interval belongs to overnight shift", Overnight(true).GrossOvertimePay == 120 && Overnight(true).ActualHours == 4);
 Check("Do not move explicitly dated times to another day", Overnight(false).GrossOvertimePay == 150);
@@ -79,3 +79,21 @@ Check("Provisional income cannot confirm a goal in the affected settlement month
     !OvertimeCalculator.HasUnverifiedSettlement([pending], [new() { Date = new(2026, 9, 1) }]));
 var absence = OvertimeCalculator.BuildMonthlySummary(Calculate(new(), Leave(monday, 0, 0, 8))).Single();
 Check("Unknown absence is not reported as approved leave", absence.LeaveHours == 0 && absence.UnclassifiedAbsenceHours == 8 && absence.LeaveDeductedPay == 0);
+
+foreach (var (date, start, end, expectedMinutes, meals) in new[]
+{
+    ("2026-11-03", "09:22", "21:45", 45, 0), ("2026-11-04", "09:19", "21:57", 57, 0),
+    ("2026-11-24", "09:16", "22:58", 118, 1), ("2026-11-24", "09:16", "23:00", 120, 1),
+    ("2026-11-24", "09:16", "21:59", 59, 0), ("2026-11-24", "09:16", "22:00", 60, 1),
+    ("2026-11-28", "11:56:40", "21:20", 443, 1), ("2026-11-28", "15:01", "21:00", 239, 0),
+    ("2026-11-28", "15:00", "21:00", 240, 1)
+})
+{
+    var day = DateOnly.Parse(date);
+    var record = Calculate(new(), new AttendanceRecord { Date = day, ClockIn = day.ToDateTime(TimeOnly.Parse(start)),
+        ClockOut = day.ToDateTime(TimeOnly.Parse(end)), DelayedDeductions = [
+            new("row", day.ToDateTime(new(19, 0)), day.ToDateTime(new(21, 0)), 120) { DetailReviewed = true }] }).Single();
+    Check($"{date} {start}-{end}: retains {expectedMinutes} minutes and {meals} meals",
+        record.DelayDeductedHours == 2 && Math.Round(record.ActualHours * 60) == expectedMinutes &&
+        record.GrossOvertimePay > 0 && record.MealAllowanceCount == meals);
+}

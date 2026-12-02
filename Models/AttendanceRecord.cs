@@ -21,8 +21,12 @@ public sealed class AttendanceRecord
 public sealed record DelayedDeductionEntry(string RecordId, DateTime? Start, DateTime? End, double Minutes)
 {
     public bool TimeOnlyRange { get; init; }
+    // v1.3.29 did not distinguish an outer form's time window from its detail rows.
+    // Absent from older JSON on purpose: re-read those intervals before using them.
+    public bool DetailReviewed { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
-    public bool HasRange => Start.HasValue && End > Start;
+    public bool HasRange => DetailReviewed && Start is DateTime start && End is DateTime end && end > start &&
+        Minutes > 0 && Math.Abs((end - start).TotalMinutes - Minutes) <= 0.005;
 }
 
 public enum LeaveKind

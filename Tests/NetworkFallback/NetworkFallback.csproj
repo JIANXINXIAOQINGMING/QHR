@@ -9,6 +9,7 @@
     <Compile Include="..\..\Models\AppSettings.cs" Link="AppSettings.cs" />
     <Compile Include="..\..\Models\AttendanceRecord.cs" Link="AttendanceRecord.cs" />
     <Compile Include="..\..\Models\HolidayInfo.cs" Link="HolidayInfo.cs" />
+    <Compile Include="..\..\Models\OvertimeRecord.cs;..\..\Models\SummaryRow.cs;..\..\Models\ChineseStatutoryHoliday.cs;..\..\Services\OvertimeCalculator.cs" />
     <Compile Include="..\..\Services\SettingsService.cs" Link="SettingsService.cs" />
     <Compile Include="..\..\Services\EncryptedAttendanceCache.cs" Link="EncryptedAttendanceCache.cs" />
     <Compile Include="..\..\Services\NetworkFailure.cs" Link="NetworkFailure.cs" />

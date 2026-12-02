@@ -37,7 +37,7 @@ public sealed class OvertimeRecord
     public double DelayDeductedHours { get; init; }
     public string DelayDeductedDurationText => FormatDuration(DelayDeductedHours);
     public string DelayDetailText => UnverifiedDelayMinutes > 0
-        ? $"{DelayDeductedDurationText}（另有 {FormatDuration(UnverifiedDelayMinutes / 60)} 缺少起止时间，暂未扣减）"
+        ? $"{DelayDeductedDurationText}（另有 {FormatDuration(UnverifiedDelayMinutes / 60)} 的审批时段待核实，暂未扣减）"
         : DelaySyncIncomplete ? $"{DelayDeductedDurationText}（审批未核实）" : DelayDeductedDurationText;
     public double ActualHours { get; init; }
     public string ActualDurationText => FormatDuration(ActualHours);

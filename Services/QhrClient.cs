@@ -455,14 +455,27 @@ public sealed class QhrClient : IDisposable
             var leaveHours = Math.Max(leaveEntries.Sum(item => item.Hours),
                 hasSummary(fresh.Date) ? fresh.LeaveHours : Math.Max(cachedReported, fresh.LeaveHours));
             var authoritative = replaceDelays(fresh.Date);
-            var incoming = fresh.DelayedDeductions.Select(entry => entry.HasRange ? entry :
-                cached.DelayedDeductions.FirstOrDefault(old => old.RecordId == entry.RecordId && old.HasRange &&
-                    old.Minutes == entry.Minutes) ?? entry);
-            var delays = MergeDelayedDeductions(authoritative ? incoming : cached.DelayedDeductions.Concat(incoming));
+            var incoming = fresh.DelayedDeductions;
+            var refreshed = incoming.Select(item => item.RecordId).ToHashSet(StringComparer.Ordinal);
+            var reparsed = requested(fresh.Date) && !fresh.DelaySyncIncomplete && incoming.Count > 0;
+            bool Obsolete(DelayedDeductionEntry entry) =>
+                !entry.DetailReviewed && entry.Start.HasValue && entry.End > entry.Start;
+            // A corrected detail can have a different ID from the obsolete envelope.
+            // An old, unrelated approval can already have disappeared from historical
+            // QHR data. Retain it as pending unless the returned detail explains it.
+            var keep = cached.DelayedDeductions.Where(old => !refreshed.Contains(old.RecordId) &&
+                !(reparsed && Obsolete(old) && incoming.Any(row => row.Start >= old.Start && row.End <= old.End)));
+            var delays = MergeDelayedDeductions(authoritative ? incoming : keep.Concat(incoming));
             var total = delays.Sum(item => item.Minutes);
             // 没有行 ID 的历史分钟无法映射到具体申请。只补回部分时保留差额，不能假定撤销。
-            if (!authoritative || (delays.Length > 0 && cached.UnverifiedDelayMinutes > 0))
-                total = Math.Max(total, cached.DelayedDeductionMinutes);
+            var unmapped = Math.Max(0, cached.DelayedDeductionMinutes - cached.DelayedDeductions.Sum(row => row.Minutes));
+            if (unmapped > 0 && (!authoritative || delays.Length > 0))
+            {
+                // The old envelope may have invented its own minute total. Do not carry
+                // that total forward as an additional minute-only deduction after repair.
+                var oldIds = cached.DelayedDeductions.Select(row => row.RecordId).ToHashSet(StringComparer.Ordinal);
+                total = Math.Max(total, unmapped + delays.Where(row => oldIds.Contains(row.RecordId)).Sum(row => row.Minutes));
+            }
             merged[fresh.Date] = new AttendanceRecord
             {
                 Date = fresh.Date,
@@ -882,14 +895,49 @@ public sealed class QhrClient : IDisposable
     private static void CollectDelayedDeductions(
         JsonElement element,
         string approvalKey,
-        ICollection<DelayedDeduction> result)
+        ICollection<DelayedDeduction> result,
+        DateOnly? inheritedDate = null)
     {
         if (element.ValueKind == JsonValueKind.Object)
         {
             TryGetString(element, "BEGINTIME", out var beginText);
             TryGetString(element, "ENDTIME", out var endText);
-            if ((TryGetString(element, "SHIFTTERM", out var shiftText) && TryParseDate(shiftText, out var date)) ||
-                (!TimeOnly.TryParse(beginText, CultureInfo.InvariantCulture, out _) && TryParseDate(beginText, out date)))
+            var rowDate = (TryGetString(element, "SHIFTTERM", out var shiftText) && TryParseDate(shiftText, out var parsedDate)) ||
+                (!TimeOnly.TryParse(beginText, CultureInfo.InvariantCulture, out _) && TryParseDate(beginText, out parsedDate))
+                ? parsedDate : inheritedDate;
+            var children = new List<DelayedDeduction>();
+            foreach (var property in element.EnumerateObject())
+                CollectDelayedDeductions(property.Value, approvalKey, children, rowDate);
+            var hasAmount = TryGetDouble(element, "AMOUNT", out var minutes);
+            if (children.Count > 0)
+            {
+                // Detail rows win over the enclosing attendance window. Distinguish
+                // a summary amount from an additional deduction; don't count both.
+                var distinct = children.GroupBy(item => (item.Date, item.Entry.RecordId))
+                    .Select(group => group.FirstOrDefault(item => item.ReportedMinutes && item.Entry.HasRange) ??
+                        group.FirstOrDefault(item => item.ReportedMinutes) ?? group.First()).ToArray();
+                // A quantified detail is independent of the outer (possibly full-shift)
+                // amount. Only use the parent to check children that lack their own amount.
+                var inferred = distinct.Where(item => !item.ReportedMinutes).ToArray();
+                if (hasAmount && minutes >= 0 && inferred.Length > 0 &&
+                    Math.Abs(distinct.Sum(item => item.Entry.Minutes) - minutes) > 0.005)
+                {
+                    foreach (var child in distinct.Where(item => item.ReportedMinutes)) result.Add(child);
+                    var remaining = minutes - distinct.Where(item => item.ReportedMinutes).Sum(item => item.Entry.Minutes);
+                    if (remaining > 0)
+                    {
+                        var amountDate = rowDate ?? inferred[0].Date;
+                        var key = TryGetString(element, "ID", out var id) ? id : "summary";
+                        result.Add(new DelayedDeduction(amountDate, new DelayedDeductionEntry(
+                            $"{approvalKey}:{amountDate:yyyyMMdd}:{key}:pending", null, null, remaining)
+                            { DetailReviewed = true }, true));
+                    }
+                    return;
+                }
+                foreach (var child in distinct) result.Add(child);
+                return;
+            }
+            if (rowDate is DateOnly date)
             {
                 var start = ReadApprovalTime(beginText, date);
                 var end = ReadApprovalTime(endText, start is DateTime first ? DateOnly.FromDateTime(first) : date);
@@ -902,28 +950,21 @@ public sealed class QhrClient : IDisposable
                 }
                 if (start.HasValue && end < start && endIsTime)
                     end = end.Value.AddDays(1); // 只有纯时刻才需要推断跨午夜。
-                TryGetDouble(element, "AMOUNT", out var minutes);
-                if (start.HasValue && end > start || minutes > 0)
+                if (hasAmount ? minutes > 0 : start.HasValue && end > start)
                 {
-                    if (minutes <= 0) minutes = (end!.Value - start!.Value).TotalMinutes;
+                    if (!hasAmount) minutes = (end!.Value - start!.Value).TotalMinutes;
                     var key = TryGetString(element, "ID", out var id) ? id :
                         FormattableString.Invariant($"{approvalKey}:{date:yyyy-MM-dd}:{beginText}:{endText}:{minutes}");
                     result.Add(new DelayedDeduction(date, new DelayedDeductionEntry(key, start, end, minutes)
-                        { TimeOnlyRange = startIsTime && endIsTime }));
-                    return;
+                        { TimeOnlyRange = startIsTime && endIsTime, DetailReviewed = true }, hasAmount));
                 }
-            }
-
-            foreach (var property in element.EnumerateObject())
-            {
-                CollectDelayedDeductions(property.Value, approvalKey, result);
             }
         }
         else if (element.ValueKind == JsonValueKind.Array)
         {
             foreach (var item in element.EnumerateArray())
             {
-                CollectDelayedDeductions(item, approvalKey, result);
+                CollectDelayedDeductions(item, approvalKey, result, inheritedDate);
             }
         }
     }
@@ -1364,7 +1405,7 @@ public sealed class QhrClient : IDisposable
         double MealAllowanceCount,
         string ShiftName);
     private sealed record DelayedApprovalCandidate(string AuthKey, DateOnly? DateHint);
-    private sealed record DelayedDeduction(DateOnly Date, DelayedDeductionEntry Entry);
+    private sealed record DelayedDeduction(DateOnly Date, DelayedDeductionEntry Entry, bool ReportedMinutes);
     private sealed record WorkflowApprovalCandidate(
         string AuthKey,
         DateOnly? DateHint,

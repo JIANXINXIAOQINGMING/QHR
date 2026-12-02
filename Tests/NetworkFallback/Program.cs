@@ -232,8 +232,21 @@ static async Task QhrDelayBackfillAsync()
     using var fixture = new Fixture();
     var cache = await fixture.CreateAttendanceCacheAsync();
     var old = fixture.Record.Date.AddMonths(-3);
+    var detailDay = old.AddDays(-7 - (((int)old.DayOfWeek + 5) % 7)); // historical Tuesday
+    var conflictDay = detailDay.AddDays(1);
+    AttendanceRecord OldEnvelope(DateOnly day, double storedMinutes) => new()
+    {
+        Date = day, ClockIn = day.ToDateTime(new(9, 16)), ClockOut = day.ToDateTime(new(22, 58)),
+        DelayedDeductionMinutes = storedMinutes, DelayedDeductions = [
+            new("v29-envelope", day.ToDateTime(new(9, 16)), day.ToDateTime(new(22, 58)), storedMinutes)]
+    };
     await cache.SaveAsync([fixture.Record, new AttendanceRecord { Date = old, DelayedDeductionMinutes = 120,
-        ClockIn = old.ToDateTime(new(20, 0)), ClockOut = old.AddDays(1).ToDateTime(new(1, 0)) }]);
+        ClockIn = old.ToDateTime(new(20, 0)), ClockOut = old.AddDays(1).ToDateTime(new(1, 0)) },
+        OldEnvelope(detailDay, 822), OldEnvelope(conflictDay, 120)]);
+    OvertimeRecord Calculate(AttendanceRecord day) => new OvertimeCalculator().Calculate([day],
+        new Dictionary<DateOnly, HolidayInfo>(), new AppSettings()).Single();
+    var provisional = Calculate((await cache.LoadAsync()).Single(row => row.Date == detailDay));
+    Check(provisional.ActualDurationText == "3h58m" && provisional.HasUnverifiedDelay, "Old inferred envelope was still deducted before backfill");
     using var handler = new StubHandler((request, _) =>
     {
         var path = request.RequestUri!.AbsolutePath;
@@ -253,6 +266,9 @@ static async Task QhrDelayBackfillAsync()
         else if (path.Contains("glist!")) response = JsonResponse(new[] {
             new { FLOWID = 49, STATUS = "完成", AUTHKEY = "sample", ABSTRACTS = $"日期 {old:yyyy-MM-dd}" } });
         else if (path.EndsWith("formlist!sample")) response = JsonResponse(new object[] {
+            new { ID = "outer", SHIFTTERM = $"{detailDay:yyyy-MM-dd}", BEGINTIME = "09:16", ENDTIME = "22:58", AMOUNT = 822,
+                rows = new[] { new { ID = "actual-detail", BEGINTIME = "19:00", ENDTIME = "21:00", AMOUNT = 120 } } },
+            new { ID = "conflict", SHIFTTERM = $"{conflictDay:yyyy-MM-dd}", BEGINTIME = "09:16", ENDTIME = "22:58", AMOUNT = 120 },
             new { ID = "a", SHIFTTERM = $"{old:yyyy-MM-dd}", BEGINTIME = "23:30", ENDTIME = "00:30", AMOUNT = 60 },
             new { ID = "b", BEGINTIME = $"{old:yyyy-MM-dd} 20:30:00", ENDTIME = $"{old:yyyy-MM-dd} 21:30:00" },
             new { ID = "b", BEGINTIME = $"{old:yyyy-MM-dd} 20:30:00", ENDTIME = $"{old:yyyy-MM-dd} 21:30:00" } });
@@ -268,6 +284,15 @@ static async Task QhrDelayBackfillAsync()
         $"Historical entries were not parsed/backfilled: {online.LastCacheStatus}");
     Check(entries[0].Start == old.ToDateTime(new(20, 30)) && entries[1].End == old.AddDays(1).ToDateTime(new(0, 30))
         && result.ClockOut == old.AddDays(1).ToDateTime(new(1, 0)), "Wrong shift day, overnight end, or cached punches");
+    var repaired = (await offline.FetchAttendanceAsync(detailDay, conflictDay)).ToDictionary(row => row.Date);
+    var actual = Calculate(repaired[detailDay]);
+    Check(repaired[detailDay].DelayedDeductions.Single().RecordId == "actual-detail" &&
+        repaired[detailDay].DelayedDeductionMinutes == 120 && !actual.HasUnverifiedDelay &&
+        actual.DelayDeductedHours == 2 && actual.ActualDurationText == "1h58m" && actual.MealAllowanceCount == 1,
+        "Historical outer form was counted instead of or in addition to the verified child");
+    var uncertain = Calculate(repaired[conflictDay]);
+    Check(uncertain.DelayDeductedHours == 0 && uncertain.UnverifiedDelayMinutes == 120 &&
+        uncertain.ActualDurationText == "3h58m", "Conflicting span swallowed the remaining overtime");
 }
 
 static async Task ApprovalReconciliationAsync()
@@ -387,7 +412,7 @@ sealed class Fixture : IDisposable
         ClockOut = DateTime.Today.AddHours(21),
         CardTimes = [DateTime.Today.AddHours(9), DateTime.Today.AddHours(21)],
         DelayedDeductionMinutes = 30,
-        DelayedDeductions = [new("sample-range", DateTime.Today.AddHours(19), DateTime.Today.AddHours(19.5), 30)],
+        DelayedDeductions = [new("sample-range", DateTime.Today.AddHours(19), DateTime.Today.AddHours(19.5), 30) { DetailReviewed = true }],
         LeaveEntries = [new LeaveEntry { Kind = LeaveKind.Personal, Hours = 1 }]
     };
 
