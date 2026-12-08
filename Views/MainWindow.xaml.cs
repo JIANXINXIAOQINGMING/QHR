@@ -879,7 +879,7 @@ public partial class MainWindow : Window
         MonthlyPayMealChart.ItemsSource = monthly.Select(item => new MonthlyAnalyticsPoint
         {
             Label = item.Label,
-            PayText = $"¥{item.Pay:N0}",
+            PayText = $"¥{item.Pay:#,##0.##}",
             MealText = $"{item.MealCount} 次",
             PayHeight = ScaleChartValue((double)item.Pay, maximumMonthlyPay, 150),
             MealHeight = ScaleChartValue(item.MealCount, maximumMonthlyMealCount, 150)
@@ -900,7 +900,7 @@ public partial class MainWindow : Window
         YearPayChart.ItemsSource = years.Select(item => new AnalyticsChartBar
         {
             Label = item.Period.Replace(" 年", string.Empty, StringComparison.Ordinal),
-            DisplayValue = $"¥{item.OvertimePay:N0}",
+            DisplayValue = $"¥{item.OvertimePay:#,##0.##}",
             BarLength = ScaleChartValue((double)item.OvertimePay, maximumYearPay, 250)
         }).ToArray();
     }

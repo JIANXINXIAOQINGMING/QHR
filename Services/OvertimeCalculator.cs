@@ -318,24 +318,23 @@ public sealed class OvertimeCalculator
                 : "打卡不完整，未计加班");
         }
 
-        DateTime intervalStart;
+        // 分别截去两次打卡的秒和小数秒，再确定加班窗口；原始打卡记录保持不变。
+        static DateTime ToMinute(DateTime time) => time.AddTicks(-(time.Ticks % TimeSpan.TicksPerMinute));
+        var clockIn = ToMinute(attendance.ClockIn.Value);
+        var intervalEnd = ToMinute(attendance.ClockOut.Value);
+        var intervalStart = clockIn;
         var workdayRuleText = string.Empty;
         if (kind == DayKind.Workday)
         {
             var earliestStart = ParseTime(settings.FlexibleWorkStartEarliest, new TimeOnly(8, 30));
             var latestStart = ParseTime(settings.FlexibleWorkStartLatest, new TimeOnly(9, 30));
             if (latestStart < earliestStart) (earliestStart, latestStart) = (latestStart, earliestStart);
-            intervalStart = attendance.Date.ToDateTime(
+            var overtimeStart = attendance.Date.ToDateTime(
                 ParseTime(settings.WorkdayOvertimeStart, new TimeOnly(19, 0)));
-            workdayRuleText = $"弹性上班 {earliestStart:HH:mm}-{latestStart:HH:mm}，{intervalStart:HH:mm} 后计时";
-            if (attendance.ClockIn.Value > intervalStart) intervalStart = attendance.ClockIn.Value;
-        }
-        else
-        {
-            intervalStart = attendance.ClockIn.Value;
+            workdayRuleText = $"弹性上班 {earliestStart:HH:mm}-{latestStart:HH:mm}，{overtimeStart:HH:mm} 后计时";
+            if (overtimeStart > intervalStart) intervalStart = overtimeStart;
         }
 
-        var intervalEnd = attendance.ClockOut.Value;
         if (intervalEnd <= intervalStart)
         {
             return (TimeSpan.Zero, TimeSpan.Zero, kind == DayKind.Workday
@@ -350,8 +349,8 @@ public sealed class OvertimeCalculator
         {
             var start = entry.Start!.Value;
             var end = entry.End!.Value;
-            if (entry.TimeOnlyRange && intervalEnd.Date > attendance.ClockIn.Value.Date &&
-                end <= attendance.ClockIn.Value && start.AddDays(1) < intervalEnd)
+            if (entry.TimeOnlyRange && intervalEnd.Date > clockIn.Date &&
+                end <= clockIn && start.AddDays(1) < intervalEnd)
                 return (Start: start.AddDays(1), End: end.AddDays(1));
             return (Start: start, End: end);
         });

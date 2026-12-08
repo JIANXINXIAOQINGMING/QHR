@@ -85,8 +85,8 @@ foreach (var (date, start, end, expectedMinutes, meals) in new[]
     ("2026-11-03", "09:22", "21:45", 45, 0), ("2026-11-04", "09:19", "21:57", 57, 0),
     ("2026-11-24", "09:16", "22:58", 118, 1), ("2026-11-24", "09:16", "23:00", 120, 1),
     ("2026-11-24", "09:16", "21:59", 59, 0), ("2026-11-24", "09:16", "22:00", 60, 1),
-    ("2026-11-24", "09:16", "21:59:50", 59, 0), ("2026-11-28", "15:00:05", "21:00", 239, 0),
-    ("2026-11-28", "11:56:40", "21:20", 443, 1), ("2026-11-28", "15:01", "21:00", 239, 0),
+    ("2026-11-24", "09:16", "21:59:50", 59, 0), ("2026-11-28", "15:00:05", "21:00", 240, 1),
+    ("2026-11-28", "11:56:40", "21:20", 444, 1), ("2026-11-28", "15:01", "21:00", 239, 0),
     ("2026-11-28", "15:00", "21:00", 240, 1)
 })
 {
@@ -107,10 +107,34 @@ var clippedSeconds = Calculate(new(), new AttendanceRecord
     ClockIn = saturday.AddHours(15).AddSeconds(5), ClockOut = saturday.AddHours(21),
     DelayedDeductions = [new("clipped", saturday.AddHours(15), saturday.AddHours(17), 120) { DetailReviewed = true }]
 }).Single();
-Check("Partial-minute overlap uses the difference in whole minutes, not two independent roundings",
-    clippedSeconds.GrossDurationText == "5h59m" && clippedSeconds.DelayDeductedDurationText == "1h59m" &&
+Check("Truncate punches before clipping approved intervals and checking the meal threshold",
+    clippedSeconds.GrossDurationText == "6h00m" && clippedSeconds.DelayDeductedDurationText == "2h00m" &&
     clippedSeconds.ActualDurationText == "4h00m" && clippedSeconds.MealAllowanceCount == 1 &&
-    clippedSeconds.SourceDescription.Contains("1h59m"));
+    clippedSeconds.SourceDescription.Contains("2h00m"));
+
+var weekendPunches = new AttendanceRecord
+{
+    Date = DateOnly.FromDateTime(saturday),
+    ClockIn = saturday.Add(new TimeSpan(10, 9, 45)), ClockOut = saturday.Add(new TimeSpan(11, 7, 5))
+};
+var weekendPay = Calculate(new(), weekendPunches).Single();
+Check("10:09:45 to 11:07:05 pays 58 weekend minutes without changing raw punches",
+    weekendPay.ActualDurationText == "0h58m" && weekendPay.GrossOvertimePay == 29m &&
+    weekendPay.OvertimePay == 29m && weekendPay.MealAllowanceCount == 0 &&
+    weekendPunches.ClockIn?.Second == 45 && weekendPunches.ClockOut?.Second == 5);
+var latePunches = Calculate(new(), new AttendanceRecord
+{
+    Date = DateOnly.FromDateTime(monday),
+    ClockIn = monday.AddHours(20).AddSeconds(59).AddMilliseconds(999), ClockOut = monday.AddHours(21)
+}).Single();
+Check("A late workday start also ignores seconds and sub-second ticks",
+    latePunches.ActualDurationText == "1h00m" && latePunches.OvertimePay == 20m && latePunches.MealAllowanceCount == 1);
+var midnightPunches = Calculate(new(), new AttendanceRecord
+{
+    Date = DateOnly.FromDateTime(saturday),
+    ClockIn = saturday.AddDays(1).AddSeconds(-1), ClockOut = saturday.AddDays(1).AddSeconds(1)
+}).Single();
+Check("Truncating overnight punches preserves their dates", midnightPunches.ActualDurationText == "0h01m");
 
 AttendanceRecord Minutes(DateTime date, int minutes) => new()
 {
