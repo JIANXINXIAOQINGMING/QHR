@@ -2979,7 +2979,7 @@ public partial class MainWindow : Window
             _editingCompletedGoalId = null;
         }
         SyncHolidayButton.IsEnabled = !busy;
-        CheckUpdateButton.IsEnabled = CheckUpdateMenuItem.IsEnabled = !busy;
+        CheckUpdateButton.IsEnabled = !busy;
         OverviewYearComboBox.IsEnabled = !busy;
         OverviewMonthComboBox.IsEnabled = !busy;
         PreviousMonthButton.IsEnabled = !busy;
@@ -3046,13 +3046,12 @@ public partial class MainWindow : Window
         var tooltip = release.HasUpdate ? $"发现新版本 v{release.DisplayVersion}，点击查看并更新" : "检查更新";
         CheckUpdateButton.ToolTip = tooltip;
         AutomationProperties.SetName(CheckUpdateButton, tooltip);
-        CheckUpdateMenuItem.Header = release.HasUpdate ? $"检查更新 · v{release.DisplayVersion}" : "检查更新";
     }
 
     private void DismissUpdateNotice_Click(object sender, RoutedEventArgs e) =>
         UpdateNotice.Visibility = Visibility.Collapsed;
 
-    private async void CheckForUpdatesMenuItem_Click(object sender, RoutedEventArgs e)
+    private async void CheckForUpdates_Click(object sender, RoutedEventArgs e)
     {
         if (_isBusy || _isLoggingOut) return;
         UpdateNotice.Visibility = Visibility.Collapsed;
