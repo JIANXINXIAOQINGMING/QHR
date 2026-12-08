@@ -19,20 +19,14 @@ public sealed class OvertimeCalculator
 
         foreach (var record in records)
         {
-            record.GrossOvertimePay = decimal.Round(
-                (decimal)Math.Max(0, record.ActualHours) * record.HourlyRate,
-                2,
-                MidpointRounding.AwayFromZero);
+            record.GrossOvertimePay = PayForMinutes(record.ActualMinutes, record.HourlyRate);
         }
         ReconcileMonthlyGrossOvertimePay(records);
 
         ApplyMonthlyPersonalLeaveDeduction(records, settings);
         foreach (var record in records)
         {
-            record.UncappedOvertimePay = decimal.Round(
-                (decimal)record.SettlementHours * record.HourlyRate,
-                2,
-                MidpointRounding.AwayFromZero);
+            record.UncappedOvertimePay = PayForMinutes(record.SettlementMinutes, record.HourlyRate);
         }
         ReconcileMonthlyUncappedOvertimePay(records);
         foreach (var record in records)
@@ -47,6 +41,10 @@ public sealed class OvertimeCalculator
         return records;
     }
 
+    // 先乘后除，避免 5 分钟等循环小数小时在半分边界向下偏移。
+    private static decimal PayForMinutes(decimal minutes, decimal hourlyRate) =>
+        decimal.Round(minutes * hourlyRate / 60m, 2, MidpointRounding.AwayFromZero);
+
     private static void ReconcileMonthlyGrossOvertimePay(IReadOnlyList<OvertimeRecord> records)
     {
         // 总加班费排除延时工时，但尚未抵扣事假和封顶。按月、日期类型和费率统一处理舍入差，
@@ -60,10 +58,7 @@ public sealed class OvertimeCalculator
                          item.HourlyRate
                      }))
         {
-            var target = decimal.Round(
-                (decimal)Math.Max(0, group.Sum(item => item.ActualHours)) * group.Key.HourlyRate,
-                2,
-                MidpointRounding.AwayFromZero);
+            var target = PayForMinutes(group.Sum(item => item.ActualMinutes), group.Key.HourlyRate);
             var current = group.Sum(item => item.GrossOvertimePay);
             var difference = target - current;
             if (difference == 0) continue;
@@ -81,7 +76,7 @@ public sealed class OvertimeCalculator
 
     private static void ReconcileMonthlyUncappedOvertimePay(IReadOnlyList<OvertimeRecord> records)
     {
-        // 工资侧按“月份 + 日期类型 + 费率”的总小时计算金额，再统一保留到分。
+        // 工资侧按“月份 + 日期类型 + 费率”的总分钟计算金额，再统一保留到分。
         // 日历仍展示逐日金额，最后一个有效日期承接最多几分钱的舍入差，确保月合计一致。
         foreach (var group in records
                      .GroupBy(item => new
@@ -92,16 +87,13 @@ public sealed class OvertimeCalculator
                          item.HourlyRate
                      }))
         {
-            var target = decimal.Round(
-                (decimal)group.Sum(item => item.SettlementHours) * group.Key.HourlyRate,
-                2,
-                MidpointRounding.AwayFromZero);
+            var target = PayForMinutes(group.Sum(item => item.SettlementMinutes), group.Key.HourlyRate);
             var current = group.Sum(item => item.UncappedOvertimePay);
             var difference = target - current;
             if (difference == 0) continue;
 
             var adjustmentRecord = group
-                .Where(item => item.SettlementHours > Epsilon)
+                .Where(item => item.SettlementMinutes > 0)
                 .OrderBy(item => item.Date)
                 .LastOrDefault();
             if (adjustmentRecord is not null)
@@ -183,10 +175,7 @@ public sealed class OvertimeCalculator
                 item.Kind,
                 item.HourlyRate
             })
-            .Sum(group => decimal.Round(
-                (decimal)Math.Max(0, group.Sum(item => item.ActualHours)) * group.Key.HourlyRate,
-                2,
-                MidpointRounding.AwayFromZero));
+            .Sum(group => PayForMinutes(group.Sum(item => item.ActualMinutes), group.Key.HourlyRate));
 
     private static OvertimeRecord BuildDailyRecord(
         AttendanceRecord attendance,
@@ -201,10 +190,10 @@ public sealed class OvertimeCalculator
             _ => settings.WorkdayRate
         };
         var (gross, overlap, description) = GetOvertimeInterval(attendance, kind, settings);
-        var rounding = Math.Clamp(settings.RoundingMinutes, 1, 240);
-        var actualMinutes = Math.Floor((gross - overlap).TotalMinutes / rounding) * rounding;
-        var hoursAfterDelay = Math.Round(actualMinutes / 60d, 6, MidpointRounding.AwayFromZero);
-        if (hoursAfterDelay + Epsilon < Math.Max(0, settings.MinimumOvertimeHours)) hoursAfterDelay = 0;
+        var rounding = (decimal)Math.Clamp(settings.RoundingMinutes, 1, 240);
+        var retained = gross - overlap;
+        var actualMinutes = decimal.Floor(retained.Ticks / (TimeSpan.TicksPerMinute * rounding)) * rounding;
+        if ((double)(actualMinutes / 60m) + Epsilon < Math.Max(0, settings.MinimumOvertimeHours)) actualMinutes = 0;
         var approvedHours = attendance.LeaveEntries.Sum(item => Math.Max(0, item.Hours));
         var personalLeaveHours = Math.Round(attendance.LeaveEntries
             .Where(item => item.Kind == LeaveKind.Personal)
@@ -214,7 +203,8 @@ public sealed class OvertimeCalculator
             .Sum(item => Math.Max(0, item.Hours)), 6, MidpointRounding.AwayFromZero);
         if (overlap > TimeSpan.Zero)
         {
-            description += $"；扣除重叠的延时工时 {FormatDuration(overlap.TotalHours)}";
+            var deductedMinutes = (int)gross.TotalMinutes - (int)retained.TotalMinutes;
+            description += $"；扣除重叠的延时工时 {OvertimeRecord.FormatMinutes(deductedMinutes)}";
         }
         if (annualLeaveHours > 0)
         {
@@ -223,8 +213,8 @@ public sealed class OvertimeCalculator
         var mealThreshold = kind == DayKind.Workday
             ? Math.Max(0, settings.WorkdayMealAllowanceMinimumHours)
             : Math.Max(0, settings.NonWorkdayMealAllowanceMinimumHours);
-        var qualifiesForMealAllowance = hoursAfterDelay > 0 &&
-                                        hoursAfterDelay + Epsilon >= mealThreshold;
+        var qualifiesForMealAllowance = actualMinutes > 0 &&
+                                        (double)(actualMinutes / 60m) + Epsilon >= mealThreshold;
         var mealAllowance = qualifiesForMealAllowance ? settings.MealAllowanceAmount : 0m;
         if (mealAllowance > 0)
         {
@@ -239,11 +229,11 @@ public sealed class OvertimeCalculator
             Kind = kind,
             HolidayName = holidayName,
             HourlyRate = rate,
-            GrossHours = gross.TotalHours,
+            GrossDuration = gross,
             UnverifiedDelayMinutes = attendance.UnverifiedDelayMinutes,
             DelaySyncIncomplete = attendance.DelaySyncIncomplete,
-            DelayDeductedHours = overlap.TotalHours,
-            ActualHours = hoursAfterDelay,
+            DelayDuration = overlap,
+            ActualMinutes = actualMinutes,
             LeaveHours = approvedHours,
             UnclassifiedAbsenceHours = Math.Max(0, attendance.LeaveHours - approvedHours),
             PersonalLeaveHours = personalLeaveHours,
@@ -263,11 +253,8 @@ public sealed class OvertimeCalculator
 
         foreach (var month in records.GroupBy(item => new { item.Date.Year, item.Date.Month }))
         {
-            var remainingLeave = Math.Round(
-                month.Sum(item => item.PersonalLeaveHours),
-                6,
-                MidpointRounding.AwayFromZero);
-            if (remainingLeave <= Epsilon) continue;
+            var remainingLeaveMinutes = month.Sum(item => (decimal)item.PersonalLeaveHours) * 60m;
+            if (remainingLeaveMinutes <= 0) continue;
 
             // 月度事假先抵低费率加班，避免把普通工作日事假放大成高倍费率扣款。
             foreach (var record in month
@@ -276,16 +263,9 @@ public sealed class OvertimeCalculator
                          .ThenBy(item => item.HourlyRate)
                          .ThenBy(item => item.Date))
             {
-                if (remainingLeave <= Epsilon) break;
-                var deducted = Math.Round(
-                    Math.Min(record.ActualHours, remainingLeave),
-                    6,
-                    MidpointRounding.AwayFromZero);
-                record.LeaveDeductedHours = deducted;
-                remainingLeave = Math.Round(
-                    Math.Max(0, remainingLeave - deducted),
-                    6,
-                    MidpointRounding.AwayFromZero);
+                if (remainingLeaveMinutes <= 0) break;
+                record.LeaveDeductedMinutes = Math.Min(record.ActualMinutes, remainingLeaveMinutes);
+                remainingLeaveMinutes -= record.LeaveDeductedMinutes;
             }
         }
     }

@@ -6,6 +6,9 @@ using QHR.Services;
 
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("Startup only notifies once for a higher version", UpdateReminderAsync),
+    ("Manual checks share an active query and then refresh", ConcurrentUpdateCheckAsync),
+    ("Startup failures stay quiet and closing cancels the check", UpdateFailureAsync),
     ("Holiday timeout tries the next source", HolidayAlternateSourceAsync),
     ("All holiday sources time out and preserve cache", HolidayCachedFallbackAsync),
     ("No holiday cache returns a visible fallback warning", HolidayNoCacheAsync),
@@ -18,6 +21,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Offline QHR makes no requests", QhrOfflineAsync),
     ("Approval timeouts retain fresh cards and cached deductions", QhrApprovalTimeoutAsync),
     ("Backfill legacy deduction intervals and retain them offline", QhrDelayBackfillAsync),
+    ("Ignore sibling attendance envelopes without losing separate delay rows", SiblingDelayRowsAsync),
+    ("Failed multi-day approval preserves deductions through the last day", MultiDayFailureAsync),
+    ("Partial same-day leave sync preserves personal leave exactly once", PartialLeaveAsync),
     ("Partial approval refresh, pagination, revocation and cross-month leave", ApprovalReconciliationAsync),
     ("Holiday failure does not block the attendance refresh", CombinedRefreshAsync)
 };
@@ -38,6 +44,62 @@ foreach (var test in tests)
 }
 Console.WriteLine($"{tests.Length - failed}/{tests.Length} passed");
 return failed == 0 ? 0 : 1;
+
+static GitHubReleaseInfo Release(Version version) =>
+    new(version, version.ToString(), "", "", null, null, 0);
+
+static async Task UpdateReminderAsync()
+{
+    var current = LocalUpdateService.CurrentVersion;
+    foreach (var version in new[] { new Version(0, 0, 1, 0), current, new Version(current.Major + 1, 0, 0, 0) })
+    {
+        var calls = 0;
+        using var session = new UpdateCheckSession(_ =>
+        {
+            calls++;
+            return Task.FromResult(Release(version));
+        });
+        var reminder = await session.CheckOnStartupAsync();
+        Check(version > current ? reminder?.Version == version : reminder is null, "Wrong update indicator");
+        Check(await session.CheckOnStartupAsync() is null && calls == 1, "Repeated startup query or notice");
+    }
+}
+
+static async Task ConcurrentUpdateCheckAsync()
+{
+    var calls = 0;
+    var pending = new TaskCompletionSource<GitHubReleaseInfo>();
+    using var session = new UpdateCheckSession(_ =>
+    {
+        calls++;
+        return pending.Task;
+    });
+    var startup = session.CheckOnStartupAsync();
+    var manual = session.CheckManuallyAsync();
+    var newer = Release(new Version(99, 0, 0, 0));
+    pending.SetResult(newer);
+    Check(await startup is null && await manual == newer && calls == 1, "Overlapping checks duplicated requests or prompts");
+    Check(await session.CheckManuallyAsync() == newer && calls == 2, "Manual retry did not refresh");
+}
+
+static async Task UpdateFailureAsync()
+{
+    var calls = 0;
+    using var session = new UpdateCheckSession(_ => ++calls == 1
+        ? Task.FromException<GitHubReleaseInfo>(new HttpRequestException("offline"))
+        : Task.FromResult(Release(new Version(99, 0, 0, 0))));
+    Check(await session.CheckOnStartupAsync() is null, "Startup exposed a network failure");
+    Check((await session.CheckManuallyAsync()).HasUpdate, "Failed startup blocked a manual retry");
+
+    var closing = new UpdateCheckSession(async token =>
+    {
+        await Task.Delay(Timeout.Infinite, token);
+        throw new Exception("Unreachable");
+    });
+    var check = closing.CheckOnStartupAsync();
+    closing.Dispose();
+    Check(await check.WaitAsync(TimeSpan.FromSeconds(2)) is null, "Closed window received a reminder");
+}
 
 static async Task HolidayAlternateSourceAsync()
 {
@@ -295,20 +357,11 @@ static async Task QhrDelayBackfillAsync()
         uncertain.ActualDurationText == "3h58m", "Conflicting span swallowed the remaining overtime");
 }
 
-static async Task ApprovalReconciliationAsync()
-{
-    using var fixture = new Fixture();
-    var today = fixture.Record.Date;
-    var old = today.AddMonths(-3);
-    var august = new DateOnly(2020, 8, 31); // Monday
-    var cache = new EncryptedAttendanceCache(fixture.DirectoryPath, "reconciliation-test");
-    await cache.SaveAsync([fixture.Record, new() { Date = old, DelayedDeductionMinutes = 120 },
-        new() { Date = august }]);
-    var phase = 0;
-    var sawSecondPage = false;
-    object Candidate(DateOnly date, string key, int flow = 49) => new { FLOWID = flow, STATUS = "完成",
-        AUTHKEY = key, ABSTRACTS = date.ToString("yyyy-MM-dd") };
-    using var handler = new StubHandler(async (request, token) =>
+static object Candidate(DateOnly date, string key, int flow = 49) => new { FLOWID = flow, STATUS = "完成",
+    AUTHKEY = key, ABSTRACTS = date.ToString("yyyy-MM-dd") };
+
+static StubHandler ApprovalHandler(Func<int, int, object> list, Func<string, HttpResponseMessage> detail) =>
+    new(async (request, token) =>
     {
         var path = request.RequestUri!.AbsolutePath;
         if (path.Contains("portal/custom"))
@@ -329,14 +382,126 @@ static async Task ApprovalReconciliationAsync()
         {
             using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
             var root = json.RootElement;
-            if (root.GetProperty("form").GetProperty("appParam").GetProperty("TREEID").GetInt32() == 7)
-                return JsonResponse(new[] { Candidate(august, "leave", 7) });
-            if (phase == 1) return JsonResponse(new { success = false, rows = Array.Empty<object>() });
-            if (phase == 0) return JsonResponse(new[] { Candidate(today, "night"), Candidate(old, "first"), Candidate(old, "broken") });
-            var next = root.GetProperty("offset").GetInt32() == 1;
-            sawSecondPage |= next;
-            return JsonResponse(new { total = 2, rows = new[] { Candidate(old, next ? "second" : "first") } });
+            return JsonResponse(list(root.GetProperty("form").GetProperty("appParam").GetProperty("TREEID").GetInt32(),
+                root.GetProperty("offset").GetInt32()));
         }
+        if (path.Contains("formlist!")) return detail(path);
+        throw new Exception("Unexpected mock request");
+    });
+
+static DateOnly RecentTuesday(DateOnly today) => today.AddDays(-(((int)today.DayOfWeek + 5) % 7));
+
+static OvertimeRecord CalculateWorkday(AttendanceRecord day) =>
+    new OvertimeCalculator().Calculate([day], new Dictionary<DateOnly, HolidayInfo>(), new AppSettings()).Single();
+
+static async Task SiblingDelayRowsAsync()
+{
+    using var fixture = new Fixture();
+    var day = RecentTuesday(fixture.Record.Date);
+    var cache = await fixture.CreateAttendanceCacheAsync();
+    var first = day.ToDateTime(new(9, 16));
+    var last = day.ToDateTime(new(22, 58));
+    await cache.SaveAsync([new() { Date = day, ClockIn = first.AddSeconds(33), ClockOut = last.AddSeconds(25),
+        DelayedDeductionMinutes = 942, DelayedDeductions = [
+            new("summary", first, last, 822) { DetailReviewed = true },
+            new("meal", day.ToDateTime(new(19, 0)), day.ToDateTime(new(21, 0)), 120) { DetailReviewed = true }] }]);
+    var legacy = CalculateWorkday((await cache.LoadAsync()).Single());
+    Check(legacy.HasUnverifiedDelay && legacy.ActualDurationText == "1h58m" && legacy.MealAllowanceCount == 1,
+        "A cached v1.3.30 full-shift sibling still swallowed the evening offline");
+    var date = day.ToString("yyyy-MM-dd");
+    var array = false;
+    var amountOnSummary = false;
+    using var handler = ApprovalHandler((flow, _) => flow == 49 ? new[] { Candidate(day, "sibling") } : Array.Empty<object>(),
+        _ => array
+            ? JsonResponse(new object[] {
+                new { ID = "summary", SHIFTTERM = date, BEGINTIME = "09:16", ENDTIME = "22:58" },
+                new { ID = "meal", SHIFTTERM = date, BEGINTIME = "19:00", ENDTIME = "21:00", AMOUNT = 120 },
+                new { ID = "other", SHIFTTERM = date, BEGINTIME = "21:30", ENDTIME = "22:00" } })
+            : JsonResponse(new { SHIFTTERM = date,
+                summary = new { ID = "summary", BEGINTIME = "09:16", ENDTIME = "22:58", AMOUNT = amountOnSummary ? 822 : (int?)null },
+                rows = new[] { new { ID = "meal", BEGINTIME = "19:00", ENDTIME = "21:00", AMOUNT = 120 } } }));
+    using var client = fixture.CreateQhrClient(handler, cache);
+    var actual = CalculateWorkday((await client.FetchAttendanceAsync(day, day)).Single());
+    Check(!actual.HasUnverifiedDelay && actual.DelayDeductedHours == 2 && actual.ActualDurationText == "1h58m" && actual.MealAllowanceCount == 1,
+        "Sibling summary swallowed overtime outside the approved period");
+    amountOnSummary = true;
+    var withAmount = CalculateWorkday((await client.FetchAttendanceAsync(day, day)).Single());
+    Check(!withAmount.HasUnverifiedDelay && withAmount.DelayDeductedHours == 2 && withAmount.ActualDurationText == "1h58m",
+        "An explicitly labelled full-shift summary was counted as an independent approval");
+    array = true;
+    await client.FetchAttendanceAsync(day, day);
+    var saved = CalculateWorkday((await cache.LoadAsync()).Single(row => row.Date == day));
+    Check(saved.DelayDeductedHours == 2.5 && saved.ActualDurationText == "1h28m" && saved.MealAllowanceCount == 1,
+        "Root-array summary counted as a deduction or removed a separate legitimate detail");
+}
+
+static async Task MultiDayFailureAsync()
+{
+    using var fixture = new Fixture();
+    var day = fixture.Record.Date;
+    var cache = await fixture.CreateAttendanceCacheAsync();
+    var revoked = false;
+    using var handler = ApprovalHandler((flow, _) => flow != 49 || revoked ? Array.Empty<object>() :
+        new[] { new { FLOWID = 49, STATUS = "完成", AUTHKEY = "multi", ABSTRACTS = $"日期 {day.AddDays(-1):yyyy-MM-dd} 至 {day:yyyy-MM-dd}" } },
+        _ => new(HttpStatusCode.ServiceUnavailable));
+    using var client = fixture.CreateQhrClient(handler, cache);
+    await client.FetchAttendanceAsync(day, day);
+    var saved = (await cache.LoadAsync()).Single(row => row.Date == day);
+    Check(saved.DelaySyncIncomplete && saved.DelayedDeductionMinutes == 30 && saved.DelayedDeductions.Single().HasRange,
+        "Failed multi-day approval incorrectly cleared day two or marked it verified");
+    revoked = true;
+    var refreshed = (await client.FetchAttendanceAsync(day, day)).Single();
+    Check(!refreshed.DelaySyncIncomplete && refreshed.DelayedDeductions.Count == 0 && refreshed.DelayedDeductionMinutes == 0,
+        "A complete list did not clear the revoked multi-day approval");
+}
+
+static async Task PartialLeaveAsync()
+{
+    using var fixture = new Fixture();
+    var day = RecentTuesday(fixture.Record.Date);
+    var cache = await fixture.CreateAttendanceCacheAsync();
+    await cache.SaveAsync([new() { Date = day, ClockIn = day.ToDateTime(new(9, 0)), ClockOut = day.ToDateTime(new(23, 0)),
+        LeaveHours = 3, LeaveEntries = [new() { Kind = LeaveKind.Personal, Hours = 2 }, new() { Kind = LeaveKind.Annual, Hours = 1 }] }]);
+    var revoked = false;
+    using var handler = ApprovalHandler((flow, _) => flow != 7 ? Array.Empty<object>() : revoked
+            ? new[] { Candidate(day, "annual", 7) } : new[] { Candidate(day, "annual", 7), Candidate(day, "personal", 7) },
+        path => path.EndsWith("!personal") ? new(HttpStatusCode.ServiceUnavailable) : JsonResponse(new {
+            ID = "annual", LEAVETYPE = "年假", BEGINTIME = $"{day:yyyy-MM-dd} 09:00", ENDTIME = $"{day:yyyy-MM-dd} 10:00", AMOUNT = 1 }));
+    using var client = fixture.CreateQhrClient(handler, cache);
+    for (var attempt = 0; attempt < 2; attempt++)
+    {
+        await client.FetchAttendanceAsync(day, day);
+        var saved = CalculateWorkday((await cache.LoadAsync()).Single(row => row.Date == day));
+        Check(saved.PersonalLeaveHours == 2 && saved.AnnualLeaveHours == 1 && saved.GrossOvertimePay == 80 && saved.OvertimePay == 40,
+            "Partial leave refresh lost personal leave or counted the annual leave twice");
+    }
+    revoked = true;
+    var complete = CalculateWorkday((await client.FetchAttendanceAsync(day, day)).Single());
+    Check(complete.PersonalLeaveHours == 0 && complete.AnnualLeaveHours == 1 && complete.OvertimePay == 80,
+        "Full leave refresh failed to apply the confirmed personal leave revocation");
+}
+
+static async Task ApprovalReconciliationAsync()
+{
+    using var fixture = new Fixture();
+    var today = fixture.Record.Date;
+    var old = today.AddMonths(-3);
+    var august = new DateOnly(2020, 8, 31); // Monday
+    var cache = new EncryptedAttendanceCache(fixture.DirectoryPath, "reconciliation-test");
+    await cache.SaveAsync([fixture.Record, new() { Date = old, DelayedDeductionMinutes = 120 },
+        new() { Date = august }]);
+    var phase = 0;
+    var sawSecondPage = false;
+    using var handler = ApprovalHandler((flow, offset) =>
+    {
+        if (flow == 7) return new[] { Candidate(august, "leave", 7) };
+        if (phase == 1) return new { success = false, rows = Array.Empty<object>() };
+        if (phase == 0) return new[] { Candidate(today, "night"), Candidate(old, "first"), Candidate(old, "broken") };
+        var next = offset == 1;
+        sawSecondPage |= next;
+        return new { total = 2, rows = new[] { Candidate(old, next ? "second" : "first") } };
+    }, path =>
+    {
         if (path.EndsWith("!broken")) return new(HttpStatusCode.ServiceUnavailable);
         if (path.EndsWith("!night")) return JsonResponse(new { ID = "night", SHIFTTERM = today.ToString("yyyy-MM-dd"), BEGINTIME = "00:30", ENDTIME = "01:30" });
         if (path.EndsWith("!leave")) return JsonResponse(new { LEAVETYPE = "事假", BEGINTIME = "2020-08-31 14:00", ENDTIME = "2020-09-01 18:00", AMOUNT = 12 });

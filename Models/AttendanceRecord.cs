@@ -24,6 +24,8 @@ public sealed record DelayedDeductionEntry(string RecordId, DateTime? Start, Dat
     // v1.3.29 did not distinguish an outer form's time window from its detail rows.
     // Absent from older JSON on purpose: re-read those intervals before using them.
     public bool DetailReviewed { get; init; }
+    // 旧缓存没有区分同一申请中的平级考勤汇总和抵扣明细。
+    public bool PeerReviewed { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public bool HasRange => DetailReviewed && Start is DateTime start && End is DateTime end && end > start &&
         Minutes > 0 && Math.Abs((end - start).TotalMinutes - Minutes) <= 0.005;

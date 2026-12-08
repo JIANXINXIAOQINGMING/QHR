@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\..\Services\UpdateCheckSession.cs;..\..\Services\GitHubReleaseUpdateService.cs;..\..\Services\LocalUpdateService.cs" />
     <Compile Include="..\..\Models\AppSettings.cs" Link="AppSettings.cs" />
     <Compile Include="..\..\Models\AttendanceRecord.cs" Link="AttendanceRecord.cs" />
     <Compile Include="..\..\Models\HolidayInfo.cs" Link="HolidayInfo.cs" />

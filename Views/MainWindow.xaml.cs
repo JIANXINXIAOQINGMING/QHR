@@ -31,6 +31,8 @@ public partial class MainWindow : Window
     private readonly FinancialGoalService _financialGoalService;
     private readonly DailyEvidenceService _dailyEvidenceService;
     private readonly OvertimeCalculator _calculator = new();
+    private readonly GitHubReleaseUpdateService _onlineUpdates = new();
+    private readonly UpdateCheckSession _updateChecks;
     private readonly ObservableCollection<OvertimeRecord> _dailyRecords = [];
     private readonly ObservableCollection<SummaryRow> _monthlyRecords = [];
     private readonly ObservableCollection<SummaryRow> _yearlyRecords = [];
@@ -78,6 +80,7 @@ public partial class MainWindow : Window
         AppSettings settings)
     {
         InitializeComponent();
+        _updateChecks = new UpdateCheckSession(_onlineUpdates.CheckLatestAsync);
         _username = username;
         _qhrClient = qhrClient;
         _settingsService = settingsService;
@@ -159,6 +162,21 @@ public partial class MainWindow : Window
         if (_isLoaded) return;
         _isLoaded = true;
         await RefreshDataAsync(false);
+        if (_qhrClient.IsOfflineMode || _isLoggingOut || !IsLoaded) return;
+
+        var token = _updateChecks.Token;
+        var release = await _updateChecks.CheckOnStartupAsync();
+        if (release is null || token.IsCancellationRequested) return;
+        ShowUpdateAvailability(release);
+        UpdateNoticeTitle.Text = $"发现新版本 v{release.DisplayVersion}";
+        UpdateNoticeCurrent.Text = $"当前版本 v{LocalUpdateService.CurrentDisplayVersion}";
+        UpdateNotice.Visibility = Visibility.Visible;
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(8), token);
+            UpdateNotice.Visibility = Visibility.Collapsed;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     private async Task RefreshDataAsync(
@@ -2961,6 +2979,7 @@ public partial class MainWindow : Window
             _editingCompletedGoalId = null;
         }
         SyncHolidayButton.IsEnabled = !busy;
+        CheckUpdateButton.IsEnabled = CheckUpdateMenuItem.IsEnabled = !busy;
         OverviewYearComboBox.IsEnabled = !busy;
         OverviewMonthComboBox.IsEnabled = !busy;
         PreviousMonthButton.IsEnabled = !busy;
@@ -3021,11 +3040,25 @@ public partial class MainWindow : Window
     private async void ProfileRefreshMenuItem_Click(object sender, RoutedEventArgs e) =>
         await RefreshDataAsync(false);
 
+    private void ShowUpdateAvailability(GitHubReleaseInfo release)
+    {
+        UpdateAvailableBadge.Visibility = release.HasUpdate ? Visibility.Visible : Visibility.Collapsed;
+        var tooltip = release.HasUpdate ? $"发现新版本 v{release.DisplayVersion}，点击查看并更新" : "检查更新";
+        CheckUpdateButton.ToolTip = tooltip;
+        AutomationProperties.SetName(CheckUpdateButton, tooltip);
+        CheckUpdateMenuItem.Header = release.HasUpdate ? $"检查更新 · v{release.DisplayVersion}" : "检查更新";
+    }
+
+    private void DismissUpdateNotice_Click(object sender, RoutedEventArgs e) =>
+        UpdateNotice.Visibility = Visibility.Collapsed;
+
     private async void CheckForUpdatesMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        if (_isBusy) return;
+        if (_isBusy || _isLoggingOut) return;
+        UpdateNotice.Visibility = Visibility.Collapsed;
+        var token = _updateChecks.Token;
         var localUpdateService = new LocalUpdateService();
-        var onlineUpdateService = new GitHubReleaseUpdateService();
+        var downloadConfirmed = false;
         var updaterLaunched = false;
         SetBusy(true, "正在检查可用更新…");
         try
@@ -3034,10 +3067,13 @@ public partial class MainWindow : Window
             Exception? onlineError = null;
             try
             {
-                release = await onlineUpdateService.CheckLatestAsync();
+                release = await _updateChecks.CheckManuallyAsync();
+                if (token.IsCancellationRequested) return;
+                ShowUpdateAvailability(release);
             }
             catch (Exception ex)
             {
+                if (token.IsCancellationRequested) return;
                 onlineError = ex;
             }
 
@@ -3080,17 +3116,19 @@ public partial class MainWindow : Window
                             MessageBoxButton.YesNo,
                             MessageBoxImage.Question);
                         if (confirm != MessageBoxResult.Yes) return;
+                        downloadConfirmed = true;
 
                         SetBusy(true, $"正在下载 v{release.DisplayVersion}…");
                         var progress = new Progress<UpdateDownloadProgress>(value =>
                         {
+                            if (token.IsCancellationRequested) return;
                             var progressText = value.TotalBytes > 0
                                 ? $"正在下载 v{release.DisplayVersion}：{FormatByteSize(value.BytesReceived)} / {FormatByteSize(value.TotalBytes)}（{value.Percent:0.0}%）"
                                 : $"正在下载 v{release.DisplayVersion}：已接收 {FormatByteSize(value.BytesReceived)}";
                             HeaderStatusText.Text = progressText;
                             RefreshOverlayStatusText.Text = progressText;
                         });
-                        selectedPackage = await onlineUpdateService.DownloadAsync(release, progress);
+                        selectedPackage = await _onlineUpdates.DownloadAsync(release, progress, token);
                     }
                 }
             }
@@ -3116,8 +3154,17 @@ public partial class MainWindow : Window
                 return;
             }
 
+            if (token.IsCancellationRequested) return;
+            if (!downloadConfirmed)
+            {
+                SetBusy(false, $"发现本地更新包 v{selectedPackage.DisplayVersion}");
+                if (MessageBox.Show(this,
+                        $"当前版本：v{LocalUpdateService.CurrentDisplayVersion}\n本地更新包：v{selectedPackage.DisplayVersion}\n\n是否现在安装并重启？",
+                        "发现本地更新包", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+                    return;
+            }
             SetBusy(true, $"正在校验 v{selectedPackage.DisplayVersion} 并准备安装…");
-            await localUpdateService.LaunchUpdaterAsync(selectedPackage);
+            await localUpdateService.LaunchUpdaterAsync(selectedPackage, token);
             updaterLaunched = true;
             HeaderStatusText.Text = "更新包校验完成，即将自动安装并重启…";
             RefreshOverlayStatusText.Text = HeaderStatusText.Text;
@@ -3127,13 +3174,14 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            if (token.IsCancellationRequested) return;
             HeaderStatusText.Text = "检查或安装更新失败";
             MessageBox.Show(this, ex.GetBaseException().Message, "更新失败",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         finally
         {
-            if (!updaterLaunched) SetBusy(false, HeaderStatusText.Text);
+            if (!updaterLaunched && !token.IsCancellationRequested) SetBusy(false, HeaderStatusText.Text);
         }
     }
 
@@ -3369,6 +3417,7 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
+        _updateChecks.Dispose();
         _autoRefreshCancellation?.Cancel();
         _autoRefreshCancellation?.Dispose();
         Mouse.OverrideCursor = null;

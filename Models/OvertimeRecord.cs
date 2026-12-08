@@ -28,27 +28,34 @@ public sealed class OvertimeRecord
         ? KindText
         : $"{KindText} · {HolidayName}";
     public decimal HourlyRate { get; init; }
-    public double GrossHours { get; init; }
-    public string GrossDurationText => FormatDuration(GrossHours);
+    internal TimeSpan GrossDuration { get; init; }
+    public double GrossHours => GrossDuration.TotalHours;
+    public string GrossDurationText => FormatMinutes((int)GrossDuration.TotalMinutes);
     public decimal GrossOvertimePay { get; set; }
     public double UnverifiedDelayMinutes { get; init; }
     public bool DelaySyncIncomplete { get; init; }
     public bool HasUnverifiedDelay => DelaySyncIncomplete || UnverifiedDelayMinutes > 0.0001;
-    public double DelayDeductedHours { get; init; }
-    public string DelayDeductedDurationText => FormatDuration(DelayDeductedHours);
+    internal TimeSpan DelayDuration { get; init; }
+    public double DelayDeductedHours => DelayDuration.TotalHours;
+    // 按扣前、扣后的完整分钟之差显示，避免单独舍入首末卡和抵扣中的秒数。
+    public string DelayDeductedDurationText => FormatMinutes(
+        (int)GrossDuration.TotalMinutes - (int)(GrossDuration - DelayDuration).TotalMinutes);
     public string DelayDetailText => UnverifiedDelayMinutes > 0
         ? $"{DelayDeductedDurationText}（另有 {FormatDuration(UnverifiedDelayMinutes / 60)} 的审批时段待核实，暂未扣减）"
         : DelaySyncIncomplete ? $"{DelayDeductedDurationText}（审批未核实）" : DelayDeductedDurationText;
-    public double ActualHours { get; init; }
+    internal decimal ActualMinutes { get; init; }
+    public double ActualHours => (double)(ActualMinutes / 60m);
     public string ActualDurationText => FormatDuration(ActualHours);
     public double LeaveHours { get; init; }
     public double UnclassifiedAbsenceHours { get; init; }
     public double PersonalLeaveHours { get; init; }
     public double AnnualLeaveHours { get; init; }
     public string LeaveSummaryText { get; init; } = string.Empty;
-    public double LeaveDeductedHours { get; set; }
+    internal decimal LeaveDeductedMinutes { get; set; }
+    public double LeaveDeductedHours => (double)(LeaveDeductedMinutes / 60m);
     // 只用于按费率结算月度事假和封顶。日期页面始终使用 ActualHours / GrossOvertimePay。
-    internal double SettlementHours => Math.Round(Math.Max(0, ActualHours - LeaveDeductedHours), 6);
+    internal decimal SettlementMinutes => Math.Max(0, ActualMinutes - LeaveDeductedMinutes);
+    internal double SettlementHours => (double)(SettlementMinutes / 60m);
     public decimal UncappedOvertimePay { get; set; }
     public decimal OvertimePay { get; set; }
     public decimal CapDeductedPay { get; set; }
@@ -61,9 +68,11 @@ public sealed class OvertimeRecord
     public decimal Amount { get; set; }
     public string SourceDescription { get; set; } = string.Empty;
 
-    private static string FormatDuration(double hours)
+    private static string FormatDuration(double hours) =>
+        FormatMinutes((int)Math.Round(hours * 60d, MidpointRounding.AwayFromZero));
+
+    internal static string FormatMinutes(int totalMinutes)
     {
-        var totalMinutes = (int)Math.Round(hours * 60d, MidpointRounding.AwayFromZero);
         var sign = totalMinutes < 0 ? "-" : string.Empty;
         var absoluteMinutes = Math.Abs(totalMinutes);
         return $"{sign}{absoluteMinutes / 60}h{absoluteMinutes % 60:00}m";

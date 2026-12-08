@@ -224,6 +224,20 @@ public sealed class EncryptedAttendanceCache
             ShiftName = record.ShiftName
         };
 
+        private DelayedDeductionEntry[] ReadDelayEntries()
+        {
+            // v1.3.30 可能同时缓存了首末卡跨度和其中的真实明细。旧档案缺少
+            // 申请归属，先挂起可疑的整班跨度，联网后由原审批重新核实。
+            var rows = DelayedDeductions ?? [];
+            if (ClockIn is not { } first || ClockOut is not { } last || rows.Count < 2) return rows.ToArray();
+            static long Minute(DateTime value) => value.Ticks / TimeSpan.TicksPerMinute;
+            return rows.Select(row => !row.PeerReviewed && row.HasRange &&
+                Minute(row.Start!.Value) <= Minute(first) && Minute(row.End!.Value) >= Minute(last) &&
+                rows.Any(other => other.HasRange && other.Start >= row.Start && other.End <= row.End &&
+                    (other.Start > row.Start || other.End < row.End))
+                ? row with { DetailReviewed = false } : row).ToArray();
+        }
+
         public AttendanceRecord ToAttendanceRecord() => new()
         {
             Date = Date,
@@ -233,7 +247,7 @@ public sealed class EncryptedAttendanceCache
             LeaveHours = LeaveHours,
             LeaveEntries = (LeaveEntries ?? []).ToArray(),
             DelayedDeductionMinutes = DelayedDeductionMinutes,
-            DelayedDeductions = (DelayedDeductions ?? []).ToArray(),
+            DelayedDeductions = ReadDelayEntries(),
             DelaySyncIncomplete = DelaySyncIncomplete,
             QhrMealAllowanceCount = QhrMealAllowanceCount,
             ShiftName = ShiftName

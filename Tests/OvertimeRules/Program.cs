@@ -85,6 +85,7 @@ foreach (var (date, start, end, expectedMinutes, meals) in new[]
     ("2026-11-03", "09:22", "21:45", 45, 0), ("2026-11-04", "09:19", "21:57", 57, 0),
     ("2026-11-24", "09:16", "22:58", 118, 1), ("2026-11-24", "09:16", "23:00", 120, 1),
     ("2026-11-24", "09:16", "21:59", 59, 0), ("2026-11-24", "09:16", "22:00", 60, 1),
+    ("2026-11-24", "09:16", "21:59:50", 59, 0), ("2026-11-28", "15:00:05", "21:00", 239, 0),
     ("2026-11-28", "11:56:40", "21:20", 443, 1), ("2026-11-28", "15:01", "21:00", 239, 0),
     ("2026-11-28", "15:00", "21:00", 240, 1)
 })
@@ -95,5 +96,36 @@ foreach (var (date, start, end, expectedMinutes, meals) in new[]
             new("row", day.ToDateTime(new(19, 0)), day.ToDateTime(new(21, 0)), 120) { DetailReviewed = true }] }).Single();
     Check($"{date} {start}-{end}: retains {expectedMinutes} minutes and {meals} meals",
         record.DelayDeductedHours == 2 && Math.Round(record.ActualHours * 60) == expectedMinutes &&
+        record.GrossDurationText == $"{expectedMinutes / 60 + 2}h{expectedMinutes % 60:00}m" &&
+        record.DelayDeductedDurationText == "2h00m" && record.ActualDurationText == $"{expectedMinutes / 60}h{expectedMinutes % 60:00}m" &&
         record.GrossOvertimePay > 0 && record.MealAllowanceCount == meals);
 }
+
+var clippedSeconds = Calculate(new(), new AttendanceRecord
+{
+    Date = DateOnly.FromDateTime(saturday),
+    ClockIn = saturday.AddHours(15).AddSeconds(5), ClockOut = saturday.AddHours(21),
+    DelayedDeductions = [new("clipped", saturday.AddHours(15), saturday.AddHours(17), 120) { DetailReviewed = true }]
+}).Single();
+Check("Partial-minute overlap uses the difference in whole minutes, not two independent roundings",
+    clippedSeconds.GrossDurationText == "5h59m" && clippedSeconds.DelayDeductedDurationText == "1h59m" &&
+    clippedSeconds.ActualDurationText == "4h00m" && clippedSeconds.MealAllowanceCount == 1 &&
+    clippedSeconds.SourceDescription.Contains("1h59m"));
+
+AttendanceRecord Minutes(DateTime date, int minutes) => new()
+{
+    Date = DateOnly.FromDateTime(date), ClockIn = date.AddHours(9), ClockOut = date.AddHours(19).AddMinutes(minutes)
+};
+var rate = new AppSettings { WorkdayRate = 20.10m };
+foreach (var paid in new[] { Calculate(rate, Minutes(monday, 5)),
+                             Calculate(rate, Minutes(monday, 1), Minutes(monday.AddDays(1), 4)) })
+{
+    var monthly = OvertimeCalculator.BuildMonthlySummary(paid).Single();
+    Check($"Five minutes at 20.10/h in {paid.Count} days rounds from 1.675 to 1.68",
+        monthly.GrossOvertimePay == 1.68m && monthly.OvertimePay == 1.68m &&
+        OvertimeCalculator.CalculateGrossOvertimePay(paid) == 1.68m);
+}
+var afterLeave = OvertimeCalculator.BuildMonthlySummary(Calculate(rate, Minutes(monday, 1),
+    Minutes(monday.AddDays(1), 64), Leave(monday.AddDays(2), 1))).Single();
+Check("Deducting leave across dates keeps five paid minutes precise",
+    afterLeave.GrossOvertimePay == 21.78m && afterLeave.LeaveDeductedPay == 20.10m && afterLeave.OvertimePay == 1.68m);
