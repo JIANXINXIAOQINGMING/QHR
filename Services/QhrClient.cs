@@ -945,8 +945,11 @@ public sealed class QhrClient : IDisposable
     {
         if (element.ValueKind == JsonValueKind.Object)
         {
-            TryGetString(element, "BEGINTIME", out var beginText);
-            TryGetString(element, "ENDTIME", out var endText);
+            // QHR 延时扣减表单中，BEGINTIME/ENDTIME 是首末卡，CARD 这组才是申请扣减区间。
+            // 仅旧格式完全没有专用字段时才读取通用起止；缺一端时不能混用首末卡。
+            var hasCardRange = HasProperty(element, "CARDBEGINTIME") || HasProperty(element, "CARDENDTIME");
+            TryGetString(element, hasCardRange ? "CARDBEGINTIME" : "BEGINTIME", out var beginText);
+            TryGetString(element, hasCardRange ? "CARDENDTIME" : "ENDTIME", out var endText);
             var rowDate = (TryGetString(element, "SHIFTTERM", out var shiftText) && TryParseDate(shiftText, out var parsedDate)) ||
                 (!TimeOnly.TryParse(beginText, CultureInfo.InvariantCulture, out _) && TryParseDate(beginText, out parsedDate))
                 ? parsedDate : inheritedDate;

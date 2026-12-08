@@ -22,6 +22,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Approval timeouts retain fresh cards and cached deductions", QhrApprovalTimeoutAsync),
     ("Backfill legacy deduction intervals and retain them offline", QhrDelayBackfillAsync),
     ("Ignore sibling attendance envelopes without losing separate delay rows", SiblingDelayRowsAsync),
+    ("Match the approved 125 minutes to the deduction fields, not punches or workflow times", SameRowDelayTimesAsync),
     ("Failed multi-day approval preserves deductions through the last day", MultiDayFailureAsync),
     ("Partial same-day leave sync preserves personal leave exactly once", PartialLeaveAsync),
     ("Partial approval refresh, pagination, revocation and cross-month leave", ApprovalReconciliationAsync),
@@ -433,6 +434,62 @@ static async Task SiblingDelayRowsAsync()
     var saved = CalculateWorkday((await cache.LoadAsync()).Single(row => row.Date == day));
     Check(saved.DelayDeductedHours == 2.5 && saved.ActualDurationText == "1h28m" && saved.MealAllowanceCount == 1,
         "Root-array summary counted as a deduction or removed a separate legitimate detail");
+}
+
+static async Task SameRowDelayTimesAsync()
+{
+    var day = new DateOnly(2026, 11, 21);
+    var first = day.ToDateTime(new(12, 17));
+    var last = day.ToDateTime(new(20, 32));
+    // Only the field layout and timings are needed. Never store a captured response in a fixture.
+    foreach (var (from, to, verified) in new[]
+    {
+        ("2026-11-21T13:55:00", "2026-11-21T16:00:00", true),
+        ("13:55", "16:00", true),
+        ("", "16:00", false),
+        ("13:55", "16:01", false)
+    })
+    {
+        using var fixture = new Fixture();
+        var cache = await fixture.CreateAttendanceCacheAsync();
+        await cache.SaveAsync([new() { Date = day, ClockIn = first, ClockOut = last,
+            DelayedDeductionMinutes = 125, DelayedDeductions = [
+                new("same-row", first, last, 125) { DetailReviewed = true, PeerReviewed = true }] }]);
+        var form = new
+        {
+            ID = "same-row", SHIFTTERM = "2026-11-21T00:00:00", AMOUNT = 125,
+            BEGINTIME = "2026-11-21T12:17:00", ENDTIME = "2026-11-21T20:32:00",
+            CARDBEGINTIME = from, CARDENDTIME = to,
+            SCANBEGINTIME = "2026-11-21T06:00:00", SCANENDTIME = "2026-11-22T05:59:00",
+            WORKBEGINTIME = "2026-11-21T09:00:00", WORKENDTIME = "2026-11-21T18:00:00"
+        };
+        var response = new { SW0600 = new
+        {
+            formData = new { AMOUNT = 0, SHIFTTERM = "", CARDBEGINTIME = "", CARDENDTIME = "" },
+            formList = new[] { new { formData = form } }
+        } };
+        var readDetail = false;
+        using var handler = ApprovalHandler((flow, _) => flow == 49 ? new[] { Candidate(day, "same-row") } : Array.Empty<object>(),
+            _ => { readDetail = true; return JsonResponse(response); });
+        using var online = fixture.CreateQhrClient(handler, cache);
+        await online.FetchAttendanceAsync(fixture.Record.Date, fixture.Record.Date);
+        Check(readDetail, "Pending November approval was not fetched");
+        using var offline = fixture.CreateQhrClient(handler, cache, offlineOnly: true);
+        var saved = (await offline.FetchAttendanceAsync(day, day)).Single();
+        var actual = CalculateWorkday(saved);
+        if (!verified)
+        {
+            Check(actual.UnverifiedDelayMinutes == 125 && actual.DelayDeductedHours == 0 &&
+                  actual.ActualDurationText == "8h15m", "Incomplete or conflicting CARD times should stay pending");
+            continue;
+        }
+        var entry = saved.DelayedDeductions.Single();
+        Check(entry.Start == day.ToDateTime(new(13, 55)) && entry.End == day.ToDateTime(new(16, 0)) &&
+              !actual.HasUnverifiedDelay && actual.DelayDeductedDurationText == "2h05m" &&
+              actual.ActualDurationText == "6h10m" && actual.GrossOvertimePay == 185m &&
+              actual.MealAllowanceCount == 1 && actual.MealAllowance == 20m && actual.Amount == 205m,
+              $"Failed to cache the approved 13:55–16:00 interval: {actual.DelayDetailText}");
+    }
 }
 
 static async Task MultiDayFailureAsync()
