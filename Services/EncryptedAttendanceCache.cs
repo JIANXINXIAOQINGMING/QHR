@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -17,7 +18,8 @@ public sealed class EncryptedAttendanceCache
     {
         PropertyNameCaseInsensitive = true
     };
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> AccountGates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _gate;
 
     public EncryptedAttendanceCache(SettingsService settingsService, string username)
         : this(settingsService.DataDirectory, username)
@@ -32,6 +34,7 @@ public sealed class EncryptedAttendanceCache
         var directory = Path.Combine(dataDirectory, "secure");
         Directory.CreateDirectory(directory);
         CachePath = Path.Combine(directory, $"attendance-{accountHash}.qhrcache");
+        _gate = AccountGates.GetOrAdd(Path.GetFullPath(CachePath), _ => new SemaphoreSlim(1, 1));
     }
 
     public string CachePath { get; }
@@ -51,40 +54,36 @@ public sealed class EncryptedAttendanceCache
         CancellationToken cancellationToken = default)
     {
         await _gate.WaitAsync(cancellationToken);
-        try
-        {
-            if (!File.Exists(CachePath)) return Array.Empty<AttendanceRecord>();
-
-            byte[]? plainBytes = null;
-            try
-            {
-                var encryptedBytes = await File.ReadAllBytesAsync(CachePath, cancellationToken);
-                plainBytes = UnprotectForCurrentUser(encryptedBytes);
-                var envelope = JsonSerializer.Deserialize<AttendanceArchive>(plainBytes, JsonOptions);
-                if (envelope is null || envelope.Version is < 1 or > 2)
-                {
-                    throw new InvalidDataException("不支持的本地考勤档案版本");
-                }
-
-                return envelope.Records
-                    .GroupBy(item => item.Date)
-                    .Select(group => group.Last().ToAttendanceRecord())
-                    .OrderBy(item => item.Date)
-                    .ToArray();
-            }
-            catch (Exception ex) when (ex is Win32Exception or JsonException or InvalidDataException)
-            {
-                PreserveUnreadableArchive();
-                return Array.Empty<AttendanceRecord>();
-            }
-            finally
-            {
-                if (plainBytes is not null) CryptographicOperations.ZeroMemory(plainBytes);
-            }
-        }
+        try { return await LoadCoreAsync(cancellationToken); }
         finally
         {
             _gate.Release();
+        }
+    }
+
+    private async Task<IReadOnlyList<AttendanceRecord>> LoadCoreAsync(CancellationToken cancellationToken)
+    {
+        if (!File.Exists(CachePath)) return Array.Empty<AttendanceRecord>();
+        byte[]? plainBytes = null;
+        try
+        {
+            var encryptedBytes = await File.ReadAllBytesAsync(CachePath, cancellationToken);
+            plainBytes = UnprotectForCurrentUser(encryptedBytes);
+            var envelope = JsonSerializer.Deserialize<AttendanceArchive>(plainBytes, JsonOptions);
+            if (envelope is null || envelope.Version is < 1 or > 2)
+                throw new InvalidDataException("不支持的本地考勤档案版本");
+            return envelope.Records.GroupBy(item => item.Date)
+                .Select(group => group.Last().ToAttendanceRecord())
+                .OrderBy(item => item.Date).ToArray();
+        }
+        catch (Exception ex) when (ex is Win32Exception or JsonException or InvalidDataException)
+        {
+            PreserveUnreadableArchive();
+            return Array.Empty<AttendanceRecord>();
+        }
+        finally
+        {
+            if (plainBytes is not null) CryptographicOperations.ZeroMemory(plainBytes);
         }
     }
 
@@ -93,33 +92,46 @@ public sealed class EncryptedAttendanceCache
         CancellationToken cancellationToken = default)
     {
         await _gate.WaitAsync(cancellationToken);
+        try { await SaveCoreAsync(records, cancellationToken); }
+        finally { _gate.Release(); }
+    }
+
+    // A sync can take minutes. Merge against the archive as it exists at save time,
+    // so an intervening local edit (or another month being refreshed) is not discarded.
+    internal async Task<IReadOnlyList<AttendanceRecord>> UpdateAsync(
+        Func<IReadOnlyList<AttendanceRecord>, IReadOnlyList<AttendanceRecord>> update,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
         try
         {
-            var envelope = new AttendanceArchive
-            {
-                SavedAt = DateTimeOffset.Now,
-                Records = records
-                    .GroupBy(item => item.Date)
-                    .Select(group => CachedAttendanceRecord.From(group.Last()))
-                    .OrderBy(item => item.Date)
-                    .ToList()
-            };
-            var plainBytes = JsonSerializer.SerializeToUtf8Bytes(envelope, JsonOptions);
-            try
-            {
-                var encryptedBytes = ProtectForCurrentUser(plainBytes);
-                var temporaryPath = CachePath + ".tmp";
-                await File.WriteAllBytesAsync(temporaryPath, encryptedBytes, cancellationToken);
-                File.Move(temporaryPath, CachePath, true);
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(plainBytes);
-            }
+            var records = update(await LoadCoreAsync(cancellationToken));
+            await SaveCoreAsync(records, cancellationToken);
+            return records;
+        }
+        finally { _gate.Release(); }
+    }
+
+    private async Task SaveCoreAsync(IEnumerable<AttendanceRecord> records, CancellationToken cancellationToken)
+    {
+        var envelope = new AttendanceArchive
+        {
+            SavedAt = DateTimeOffset.Now,
+            Records = records.GroupBy(item => item.Date)
+                .Select(group => CachedAttendanceRecord.From(group.Last()))
+                .OrderBy(item => item.Date).ToList()
+        };
+        var plainBytes = JsonSerializer.SerializeToUtf8Bytes(envelope, JsonOptions);
+        try
+        {
+            var encryptedBytes = ProtectForCurrentUser(plainBytes);
+            var temporaryPath = CachePath + ".tmp";
+            await File.WriteAllBytesAsync(temporaryPath, encryptedBytes, cancellationToken);
+            File.Move(temporaryPath, CachePath, true);
         }
         finally
         {
-            _gate.Release();
+            CryptographicOperations.ZeroMemory(plainBytes);
         }
     }
 
@@ -198,6 +210,7 @@ public sealed class EncryptedAttendanceCache
     private sealed class CachedAttendanceRecord
     {
         public DateOnly Date { get; init; }
+        public bool HolidayUsesWeekendRate { get; init; }
         public DateTime? ClockIn { get; init; }
         public DateTime? ClockOut { get; init; }
         public List<DateTime> CardTimes { get; init; } = [];
@@ -212,6 +225,7 @@ public sealed class EncryptedAttendanceCache
         public static CachedAttendanceRecord From(AttendanceRecord record) => new()
         {
             Date = record.Date,
+            HolidayUsesWeekendRate = record.HolidayUsesWeekendRate,
             ClockIn = record.ClockIn,
             ClockOut = record.ClockOut,
             CardTimes = record.CardTimes.OrderBy(item => item).ToList(),
@@ -241,6 +255,7 @@ public sealed class EncryptedAttendanceCache
         public AttendanceRecord ToAttendanceRecord() => new()
         {
             Date = Date,
+            HolidayUsesWeekendRate = HolidayUsesWeekendRate,
             ClockIn = ClockIn,
             ClockOut = ClockOut,
             CardTimes = CardTimes.OrderBy(item => item).ToArray(),

@@ -24,9 +24,10 @@ public sealed class OvertimeRecord
         _ => "工作日"
     };
     public string HolidayName { get; init; } = string.Empty;
-    public string DateTypeText => string.IsNullOrWhiteSpace(HolidayName)
+    public bool HolidayUsesWeekendRate { get; init; }
+    public string DateTypeText => (string.IsNullOrWhiteSpace(HolidayName)
         ? KindText
-        : $"{KindText} · {HolidayName}";
+        : $"{KindText} · {HolidayName}") + (HolidayUsesWeekendRate ? " · 按周末计费" : string.Empty);
     public decimal HourlyRate { get; init; }
     internal TimeSpan GrossDuration { get; init; }
     public double GrossHours => GrossDuration.TotalHours;

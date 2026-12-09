@@ -19,6 +19,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("QHR timeout without cache has a Chinese explanation", QhrNoCacheAsync),
     ("Caller cancellation does not become a QHR fallback", QhrCancellationAsync),
     ("Offline QHR makes no requests", QhrOfflineAsync),
+    ("Holiday rate choices survive reopening and are isolated by account and date", QhrHolidayRatePersistenceAsync),
     ("Approval timeouts retain fresh cards and cached deductions", QhrApprovalTimeoutAsync),
     ("Backfill legacy deduction intervals and retain them offline", QhrDelayBackfillAsync),
     ("Ignore sibling attendance envelopes without losing separate delay rows", SiblingDelayRowsAsync),
@@ -249,10 +250,49 @@ static async Task QhrOfflineAsync()
     Check(result.Count == 1 && handler.RequestCount == 0, "Offline QHR contacted the network");
 }
 
+static async Task QhrHolidayRatePersistenceAsync()
+{
+    using var fixture = new Fixture();
+    using var handler = new StubHandler((_, _) => throw new Exception("Local edits must not contact QHR"));
+    var cache = await fixture.CreateAttendanceCacheAsync();
+    var day = fixture.Record.Date;
+    var next = day.AddDays(1);
+    await cache.SaveAsync([fixture.Record, new AttendanceRecord { Date = next }]);
+    var other = new EncryptedAttendanceCache(fixture.DirectoryPath, "other-test-account");
+    await other.SaveAsync([fixture.Record]);
+
+    using (var client = fixture.CreateQhrClient(handler, cache, offlineOnly: true))
+    {
+        var changed = await client.SetHolidayWeekendRateAsync(day, true);
+        Check(changed.HolidayUsesWeekendRate && changed.CardTimes.SequenceEqual(fixture.Record.CardTimes) &&
+              changed.DelayedDeductions.Single().Minutes == 30 && changed.LeaveEntries.Single().Hours == 1,
+              "Changing a rate lost attendance details");
+    }
+
+    var reopened = new EncryptedAttendanceCache(fixture.DirectoryPath, "test-account");
+    using var offline = fixture.CreateQhrClient(handler, reopened, offlineOnly: true);
+    var rows = await offline.FetchAttendanceAsync(day, next);
+    Check(rows.Count == 2 && rows[0].HolidayUsesWeekendRate && !rows[1].HolidayUsesWeekendRate &&
+          !(await other.LoadAsync()).Single().HolidayUsesWeekendRate, "Rate selection leaked or disappeared");
+    await offline.SetHolidayWeekendRateAsync(day, false);
+    Check(!(await cache.LoadAsync()).First().HolidayUsesWeekendRate, "Reverting to the default did not persist");
+    try
+    {
+        await offline.SetHolidayWeekendRateAsync(next.AddDays(1), true);
+        throw new Exception("A rate selection created attendance for a missing date");
+    }
+    catch (InvalidOperationException)
+    {
+        Check((await cache.LoadAsync()).Count == 2 && handler.RequestCount == 0, "Unexpected attendance or network request");
+    }
+}
+
 static async Task QhrApprovalTimeoutAsync()
 {
     using var fixture = new Fixture();
     var cache = await fixture.CreateAttendanceCacheAsync();
+    using var noNetwork = new StubHandler((_, _) => throw new Exception("Local edits must not contact QHR"));
+    using var editor = fixture.CreateQhrClient(noNetwork, cache, offlineOnly: true);
     using var handler = new StubHandler(async (request, token) =>
     {
         var path = request.RequestUri!.AbsolutePath;
@@ -270,11 +310,15 @@ static async Task QhrApprovalTimeoutAsync()
             return response;
         }
         if (path.EndsWith(".220302"))
+        {
+            // This edit occurs after the refresh read its initial cache snapshot.
+            await editor.SetHolidayWeekendRateAsync(fixture.Record.Date, true);
             return JsonResponse(new { rows = new[]
             {
                 new { SHIFTTERM = fixture.Record.Date.ToString("yyyy-MM-dd"), CARDTIME = $"{fixture.Record.Date:yyyy-MM-dd} 09:00:00" },
                 new { SHIFTTERM = fixture.Record.Date.ToString("yyyy-MM-dd"), CARDTIME = $"{fixture.Record.Date:yyyy-MM-dd} 22:00:00" }
             } });
+        }
         if (path.EndsWith(".220398")) return JsonResponse(new { rows = Array.Empty<object>() });
         throw new Exception($"Unexpected request path: {path}");
     });
@@ -282,6 +326,8 @@ static async Task QhrApprovalTimeoutAsync()
     var progress = new RecordedProgress();
     var result = await client.FetchAttendanceAsync(fixture.Record.Date, fixture.Record.Date, progress);
     Check(result.Count == 1 && result[0].ClockOut?.Hour == 22, "Approval timeout discarded fresh cards");
+    Check(result[0].HolidayUsesWeekendRate && (await cache.LoadAsync()).Single().HolidayUsesWeekendRate,
+        "Refreshing attendance reverted a concurrent local holiday rate edit");
     Check(result[0].DelayedDeductionMinutes == 30 && result[0].DelayedDeductions.Single().HasRange &&
         result[0].LeaveEntries.Count == 1, "Approval timeout erased cached deductions");
     Check(progress.Messages.Any(item => item.Contains("延时工时接口请求超时")) &&

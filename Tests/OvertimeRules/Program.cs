@@ -153,3 +153,36 @@ var afterLeave = OvertimeCalculator.BuildMonthlySummary(Calculate(rate, Minutes(
     Minutes(monday.AddDays(1), 64), Leave(monday.AddDays(2), 1))).Single();
 Check("Deducting leave across dates keeps five paid minutes precise",
     afterLeave.GrossOvertimePay == 21.78m && afterLeave.LeaveDeductedPay == 20.10m && afterLeave.OvertimePay == 1.68m);
+
+var oct1 = new DateOnly(2026, 10, 1);
+var oct2 = oct1.AddDays(1);
+var makeupSunday = oct1.AddDays(3);
+var nationalDayCalendar = new[] { oct1, oct2, makeupSunday }.ToDictionary(d => d,
+    d => new HolidayInfo { Date = d, Name = "国庆节", IsOffDay = d != makeupSunday });
+AttendanceRecord HolidayShift(DateOnly date, bool weekendRate = false) => new()
+{
+    Date = date, ClockIn = date.ToDateTime(new TimeOnly(16, 0)), ClockOut = date.ToDateTime(new TimeOnly(20, 0)),
+    HolidayUsesWeekendRate = weekendRate
+};
+var holidayRates = new AppSettings { HolidayRate = 67.5m, WeekendRate = 32.5m,
+    EnableOvertimePayCap = true, MonthlyOvertimePayCap = 10, ExcludeHolidayPayFromCap = true };
+var mixedHolidays = calculator.Calculate([HolidayShift(oct1), HolidayShift(oct2, true)], nationalDayCalendar, holidayRates);
+var holidaySummary = OvertimeCalculator.BuildMonthlySummary(mixedHolidays).Single();
+Check("Custom weekend rate applies only on selected statutory holiday, retaining four holiday hours and meal per date",
+    mixedHolidays[0].HourlyRate == 67.5m && mixedHolidays[0].OvertimePay == 270m && !mixedHolidays[0].HolidayUsesWeekendRate &&
+    mixedHolidays[1].HourlyRate == 32.5m && mixedHolidays[1].GrossOvertimePay == 130m && mixedHolidays[1].OvertimePay == 130m &&
+    mixedHolidays[1].DateTypeText.Contains("按周末计费") && holidaySummary.HolidayHours == 8 && holidaySummary.WeekendHours == 0 &&
+    holidaySummary.MealAllowanceCount == 2 && holidaySummary.CapDeductedPay == 0 && holidaySummary.TotalAmount == 440m &&
+    OvertimeCalculator.CalculateGrossOvertimePay(mixedHolidays) == 400m);
+var restoredHoliday = calculator.Calculate([HolidayShift(oct2)], nationalDayCalendar, holidayRates).Single();
+Check("Returning to holiday rate restores normal holiday pay and date label",
+    restoredHoliday.OvertimePay == 270m && !restoredHoliday.DateTypeText.Contains("按周末计费"));
+var makeup = calculator.Calculate([HolidayShift(makeupSunday, true)], nationalDayCalendar, holidayRates).Single();
+Check("A saved override cannot turn a makeup workday into a holiday or change its hourly rate",
+    makeup.Kind == DayKind.Workday && !makeup.HolidayUsesWeekendRate && makeup.ActualHours == 1 &&
+    makeup.GrossOvertimePay == 20m && makeup.OvertimePay == 10m);
+var leaveOnHoliday = calculator.Calculate([HolidayShift(oct2, true), HolidayShift(oct1.AddDays(9)),
+    Leave(oct1.AddDays(11).ToDateTime(TimeOnly.MinValue), 5)], nationalDayCalendar, holidayRates);
+Check("Leave settles weekend first, then debits the holiday at its selected hourly rate",
+    leaveOnHoliday[0].LeaveDeductedHours == 1 && leaveOnHoliday[0].OvertimePay == 97.5m &&
+    leaveOnHoliday[1].LeaveDeductedHours == 4);

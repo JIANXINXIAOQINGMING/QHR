@@ -11,11 +11,14 @@ public sealed class SettingsService
         WriteIndented = true
     };
 
-    public SettingsService()
+    public SettingsService() : this(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "QHR.Overtime"))
     {
-        DataDirectory = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "QHR.Overtime");
+    }
+
+    public SettingsService(string dataDirectory)
+    {
+        DataDirectory = Path.GetFullPath(dataDirectory);
         Directory.CreateDirectory(DataDirectory);
     }
 

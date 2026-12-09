@@ -61,6 +61,7 @@ public partial class MainWindow : Window
     private int _analyticsRangeYears = 1;
     private int _analyticsSelectedYear = DateTime.Today.Year;
     private DateOnly? _openedDetailDate;
+    private bool _savingDayHolidayRate;
     private DateOnly _expenseSelectedMonth = new(DateTime.Today.Year, DateTime.Today.Month, 1);
     private DateOnly? _openedExpenseDate;
     private string? _editingExpenseId;
@@ -316,6 +317,8 @@ public partial class MainWindow : Window
         HolidayDetailStatusText.Text = _holidayService.LastStatus;
         HolidaySourceDisplayTextBox.Text = _settings.HolidaySourceUrl;
         OverviewStatusText.Text = $"节假日：{_holidayService.LastStatus} · 考勤：{_qhrClient.LastCacheStatus}";
+        if (_openedDetailDate is DateOnly openDate && DayDetailOverlay.IsVisible)
+            RenderDayDetail(openDate);
     }
 
     private void UpdateCalendar(IReadOnlyList<OvertimeRecord> records)
@@ -409,6 +412,15 @@ public partial class MainWindow : Window
         if (sender is not FrameworkElement { DataContext: CalendarDayCell cell } ||
             cell.Date is not DateOnly date) return;
 
+        _openedDetailDate = date;
+        RenderDayDetail(date);
+        DayDetailOverlay.Visibility = Visibility.Visible;
+        e.Handled = true;
+        await LoadDayEvidenceAsync(date);
+    }
+
+    private void RenderDayDetail(DateOnly date)
+    {
         var record = _currentCalculatedRecords.LastOrDefault(item => item.Date == date);
         DayDetailTitleText.Text = $"{date:yyyy 年 MM 月 dd 日} · {GetWeekText(date.DayOfWeek)}";
         DayDetailSubtitleText.Text = record?.DateTypeText ?? GetDateTypeText(date);
@@ -428,10 +440,52 @@ public partial class MainWindow : Window
         DayDetailOvertimePayText.Foreground = record?.Kind == DayKind.Holiday
             ? (Brush)FindResource("HolidayBrush")
             : (Brush)FindResource("AccentBrush");
-        _openedDetailDate = date;
-        DayDetailOverlay.Visibility = Visibility.Visible;
-        e.Handled = true;
-        await LoadDayEvidenceAsync(date);
+        HolidayRatePanel.Visibility = record?.Kind == DayKind.Holiday ? Visibility.Visible : Visibility.Collapsed;
+        if (record?.Kind != DayKind.Holiday) return;
+        DayHolidayStandardRate.Content = FormatDayRate("节假日（默认）", _settings.HolidayRate);
+        DayHolidayWeekendRate.Content = FormatDayRate("周末（未报备）", _settings.WeekendRate);
+        DayHolidayRateComboBox.IsEnabled = !_savingDayHolidayRate && !_isBusy;
+        DayHolidayRateComboBox.SelectedIndex = record.HolidayUsesWeekendRate ? 1 : 0;
+    }
+
+    private string FormatDayRate(string label, decimal rate)
+    {
+        var multiplier = _settings.WorkdayRate > 0
+            ? $" · {(double)rate / (double)_settings.WorkdayRate:0.##} 倍"
+            : string.Empty;
+        return $"{label}{multiplier} · ¥{rate:0.00}/小时";
+    }
+
+    private async void DayHolidayRate_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isBusy || _savingDayHolidayRate || _openedDetailDate is not DateOnly date ||
+            DayHolidayRateComboBox.SelectedIndex < 0) return;
+        var record = _currentCalculatedRecords.LastOrDefault(item => item.Date == date);
+        var useWeekendRate = DayHolidayRateComboBox.SelectedIndex == 1;
+        if (record?.Kind != DayKind.Holiday || record.HolidayUsesWeekendRate == useWeekendRate) return;
+
+        _savingDayHolidayRate = true;
+        DayHolidayRateComboBox.IsEnabled = false;
+        try
+        {
+            var updated = await _qhrClient.SetHolidayWeekendRateAsync(date, useWeekendRate);
+            _lastAttendance = _lastAttendance.Select(item => item.Date == date ? updated : item).ToArray();
+            RecalculateCurrentResults();
+            if (_analysisLoadedOn is not null)
+            {
+                _analysisAttendance = _analysisAttendance.Select(item => item.Date == date ? updated : item).ToArray();
+                RecalculateAnalysisResults();
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "无法应用当天计费倍数", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            _savingDayHolidayRate = false;
+            if (_openedDetailDate is DateOnly openDate && DayDetailOverlay.IsVisible) RenderDayDetail(openDate);
+        }
     }
 
     private void CloseDayDetailButton_Click(object sender, RoutedEventArgs e)
@@ -2988,6 +3042,7 @@ public partial class MainWindow : Window
         HeaderStatusText.Text = status;
         RefreshOverlayStatusText.Text = status;
         RefreshOverlay.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        DayHolidayRateComboBox.IsEnabled = !busy && !_savingDayHolidayRate;
         Mouse.OverrideCursor = busy ? Cursors.Wait : null;
     }
 

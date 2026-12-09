@@ -67,6 +67,7 @@ public sealed class DataBackupService
         var manifest = new BackupManifest
         {
             FormatVersion = FormatVersion,
+            IncludesHolidayRateSelections = true,
             CreatedAt = DateTimeOffset.Now,
             AppVersion = LocalUpdateService.CurrentDisplayVersion,
             Account = _username,
@@ -370,7 +371,8 @@ public sealed class DataBackupService
             .GroupBy(item => item.Id, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.Last(), StringComparer.Ordinal);
         var attendanceConflicts = package.Attendance.Count(item =>
-            localAttendanceByDate.TryGetValue(item.Date, out var local) && !AttendanceEquals(local, item));
+            localAttendanceByDate.TryGetValue(item.Date, out var local) &&
+            !AttendanceEquals(local, item, package.Manifest.IncludesHolidayRateSelections));
         var expenseConflicts = package.Goal.Expenses.Count(item =>
             localExpensesById.TryGetValue(item.Id, out var local) && !ExpenseEquals(local, item));
         var completedGoalConflicts = package.Goal.CompletedGoals.Count(item =>
@@ -419,13 +421,17 @@ public sealed class DataBackupService
             await _settingsService.SaveAsync(_activeSettings, cancellationToken);
         }
 
-        var localAttendance = await _attendanceCache.LoadAsync(cancellationToken);
-        var mergedAttendance = localAttendance.ToDictionary(item => item.Date);
-        foreach (var item in package.Attendance)
+        var mergedAttendance = await _attendanceCache.UpdateAsync(localAttendance =>
         {
-            if (!mergedAttendance.ContainsKey(item.Date) || useBackup) mergedAttendance[item.Date] = item;
-        }
-        await _attendanceCache.SaveAsync(mergedAttendance.Values.OrderBy(item => item.Date), cancellationToken);
+            var byDate = localAttendance.ToDictionary(item => item.Date);
+            foreach (var item in package.Attendance)
+            {
+                if (!byDate.TryGetValue(item.Date, out var local)) byDate[item.Date] = item;
+                else if (useBackup) byDate[item.Date] = package.Manifest.IncludesHolidayRateSelections
+                    ? item : item with { HolidayUsesWeekendRate = local.HolidayUsesWeekendRate };
+            }
+            return byDate.Values.OrderBy(item => item.Date).ToArray();
+        }, cancellationToken);
 
         progress?.Report("正在合并目标与消费记录…");
         var localGoal = await _goalService.LoadAsync(cancellationToken);
@@ -698,8 +704,9 @@ public sealed class DataBackupService
             JsonSerializer.Serialize(right, JsonOptions),
             StringComparison.Ordinal);
 
-    private static bool AttendanceEquals(AttendanceRecord left, AttendanceRecord right) =>
+    private static bool AttendanceEquals(AttendanceRecord left, AttendanceRecord right, bool compareHolidayRate) =>
         left.Date == right.Date &&
+        (!compareHolidayRate || left.HolidayUsesWeekendRate == right.HolidayUsesWeekendRate) &&
         left.ClockIn == right.ClockIn &&
         left.ClockOut == right.ClockOut &&
         left.CardTimes.SequenceEqual(right.CardTimes) &&

@@ -64,6 +64,20 @@ public sealed class QhrClient : IDisposable
     public bool IsOfflineMode => _offlineOnly;
     public string LastCacheStatus { get; private set; } = "本地加密档案尚无数据";
 
+    public async Task<AttendanceRecord> SetHolidayWeekendRateAsync(
+        DateOnly date, bool useWeekendRate, CancellationToken cancellationToken = default)
+    {
+        if (_attendanceCache is null) throw new InvalidOperationException("无法保存：当前账号没有本地考勤档案。");
+        var records = await _attendanceCache.UpdateAsync(current =>
+        {
+            if (!current.Any(item => item.Date == date))
+                throw new InvalidOperationException("本地未保存当天的考勤记录，请先刷新考勤后重试。");
+            return current.Select(item => item.Date == date
+                ? item with { HolidayUsesWeekendRate = useWeekendRate } : item).ToArray();
+        }, cancellationToken);
+        return records.Single(item => item.Date == date);
+    }
+
     public async Task<(IReadOnlyList<AttendanceRecord> Records, bool HasAllRequestedMonths)> LoadCachedAttendanceAsync(
         DateOnly startDate,
         DateOnly endDate,
@@ -373,15 +387,16 @@ public sealed class QhrClient : IDisposable
             })
             .ToArray();
 
-        var mergedRecords = MergeAttendanceRecords(cachedRecords, freshRecords,
-            date => IsRecent(date) && delaySync.IsCompleteFor(date), IsRequested,
-            IsRecent, leaveApprovalSyncSucceeded, summaryByDate.ContainsKey);
+        IReadOnlyList<AttendanceRecord> Merge(IReadOnlyList<AttendanceRecord> current) =>
+            MergeAttendanceRecords(current, freshRecords, date => IsRecent(date) && delaySync.IsCompleteFor(date),
+                IsRequested, IsRecent, leaveApprovalSyncSucceeded, summaryByDate.ContainsKey);
+        IReadOnlyList<AttendanceRecord> mergedRecords;
         if (_attendanceCache is not null)
         {
             progress?.Report("正在加密保存本地考勤档案…");
             try
             {
-                await _attendanceCache.SaveAsync(mergedRecords, cancellationToken);
+                mergedRecords = await _attendanceCache.UpdateAsync(Merge, cancellationToken);
                 if (leaveApprovalSyncSucceeded)
                 {
                     try
@@ -397,9 +412,11 @@ public sealed class QhrClient : IDisposable
             }
             catch (Exception ex) when (!NetworkFailure.IsCallerCancellation(ex, cancellationToken))
             {
+                mergedRecords = Merge(cachedRecords);
                 LastCacheStatus = "本地加密保存失败";
             }
         }
+        else mergedRecords = Merge(cachedRecords);
 
         if (syncWarnings.Count > 0)
             LastCacheStatus = $"{LastCacheStatus} · {string.Join("；", syncWarnings)}";
@@ -482,6 +499,7 @@ public sealed class QhrClient : IDisposable
             merged[fresh.Date] = new AttendanceRecord
             {
                 Date = fresh.Date,
+                HolidayUsesWeekendRate = cached.HolidayUsesWeekendRate,
                 ClockIn = cardTimes.Length > 0 ? cardTimes[0] : fresh.ClockIn ?? cached.ClockIn,
                 ClockOut = cardTimes.Length > 0 ? cardTimes[^1] : fresh.ClockOut ?? cached.ClockOut,
                 CardTimes = cardTimes,

@@ -183,8 +183,11 @@ public sealed class OvertimeCalculator
         AppSettings settings)
     {
         var (kind, holidayName) = GetDayKind(attendance.Date, calendar);
+        // 报备选择只决定当天时薪，不能改变真实日期类型及餐补、事假分配和封顶规则。
+        var holidayUsesWeekendRate = kind == DayKind.Holiday && attendance.HolidayUsesWeekendRate;
         var rate = kind switch
         {
+            DayKind.Holiday when holidayUsesWeekendRate => settings.WeekendRate,
             DayKind.Holiday => settings.HolidayRate,
             DayKind.Weekend => settings.WeekendRate,
             _ => settings.WorkdayRate
@@ -228,6 +231,7 @@ public sealed class OvertimeCalculator
             ClockOutText = attendance.ClockOut?.ToString("HH:mm") ?? "--:--",
             Kind = kind,
             HolidayName = holidayName,
+            HolidayUsesWeekendRate = holidayUsesWeekendRate,
             HourlyRate = rate,
             GrossDuration = gross,
             UnverifiedDelayMinutes = attendance.UnverifiedDelayMinutes,

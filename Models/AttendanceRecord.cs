@@ -1,8 +1,10 @@
 namespace QHR.Models;
 
-public sealed class AttendanceRecord
+public sealed record AttendanceRecord
 {
     public DateOnly Date { get; init; }
+    // Local payroll choice for this account/date; QHR attendance sync is not its source.
+    public bool HolidayUsesWeekendRate { get; init; }
     public DateTime? ClockIn { get; init; }
     public DateTime? ClockOut { get; init; }
     public IReadOnlyList<DateTime> CardTimes { get; init; } = Array.Empty<DateTime>();

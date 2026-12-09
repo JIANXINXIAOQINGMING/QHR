@@ -8,6 +8,7 @@ public enum BackupConflictMode
 
 public sealed class BackupManifest
 {
+    public bool IncludesHolidayRateSelections { get; set; }
     public int FormatVersion { get; set; } = 1;
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.Now;
     public string AppVersion { get; set; } = string.Empty;
